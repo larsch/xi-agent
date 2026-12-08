@@ -559,6 +559,26 @@ fn push_sources(
     }
 }
 
+/// `true` when a tool call's rendered text cannot change again, even though
+/// the turn that produced it is still streaming.
+///
+/// `ask_user` blocks the agent loop until the user answers.  Once its complete
+/// arguments have arrived the prompt and context text are final, so flagging
+/// them as streaming would make them unselectable for as long as the question
+/// is pending.
+fn tool_call_text_is_final(msg: &Message) -> bool {
+    if msg.tool_name.as_deref() != Some("ask_user") {
+        return false;
+    }
+    // Streamed arguments are represented as an empty object until the call is
+    // complete (see `LiveTurn::render_overlay`), so a non-empty argument object
+    // means the question text has been fully delivered.
+    msg.tool_args
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|args| !args.is_empty())
+}
+
 /// Render a single message (and, for a tool call, its paired result) into
 /// final [`LogBlock`]s. Does not consult the cache.
 #[allow(clippy::too_many_arguments)]
@@ -731,6 +751,10 @@ fn render_message_blocks(
         Role::ToolCall => {
             let prev = lines.len();
             let block_id = format!("message:{idx}:tool");
+            // A pending `ask_user` prompt blocks the turn until the user
+            // answers, so its text is final even though the turn is still
+            // active.  Keep it selectable instead of treating it as streaming.
+            let intent_streaming = msg_streaming && !tool_call_text_is_final(msg);
             let mut block_cfg = cfg.clone();
             block_cfg.full_output |= expanded_blocks.contains(&block_id);
             render_tool_call(
@@ -741,7 +765,7 @@ fn render_message_blocks(
                 theme,
                 display,
                 &mut lines,
-                msg_streaming,
+                intent_streaming,
             );
             push_sources(
                 &mut sources,
@@ -752,7 +776,7 @@ fn render_message_blocks(
                 tool_block_kind(msg, false),
                 "intent",
                 3,
-                msg_streaming,
+                intent_streaming,
             );
             if let Some((_, _, _, identity)) = ranges.last_mut() {
                 *identity = block_id.clone();
@@ -3634,6 +3658,65 @@ mod tests {
         assert!(
             text.iter().any(|t| t.contains("What do you want?")),
             "question should be visible in the log"
+        );
+    }
+
+    #[test]
+    fn pending_ask_user_prompt_stays_selectable_while_turn_is_active() {
+        let call = Message::tool_call(
+            "c1",
+            "ask_user",
+            serde_json::json!({"question": "What do you want?", "context": "Some context."}),
+        );
+        // The turn is still active while the answer is pending, but the prompt
+        // text is final.
+        let (lines, sources) = build_log_layout(
+            &[call],
+            true,
+            120,
+            &cfg(),
+            &crate::theme::Theme::default(),
+            &crate::config::DisplayConfig::default(),
+        )
+        .flatten();
+
+        assert!(!sources.is_empty(), "pending prompt should render");
+        assert!(
+            sources.iter().all(|source| !source.streaming),
+            "pending ask_user prompt must stay selectable"
+        );
+
+        let mut mouse = crate::mouse_select::MouseSelectState::new();
+        mouse.visible_lines = lines;
+        mouse.hit_map = sources;
+        mouse.log_area_width = 120;
+        assert!(
+            mouse.handle_mouse_down(0, 0, true),
+            "a drag must start on the pending ask_user prompt"
+        );
+    }
+
+    #[test]
+    fn streaming_ask_user_args_remain_unselectable() {
+        let mut call = Message::tool_call("c1", "ask_user", serde_json::json!({}));
+        call.tool_partial_args = Some("{\"question\": \"What do you think".to_string());
+        call.tool_partial_snapshot = Some(serde_json::json!({"question": "What do you think?"}));
+        call.tool_streaming_field = Some("question".to_string());
+
+        let (_, sources) = build_log_layout(
+            &[call],
+            true,
+            120,
+            &cfg(),
+            &crate::theme::Theme::default(),
+            &crate::config::DisplayConfig::default(),
+        )
+        .flatten();
+
+        assert!(!sources.is_empty(), "streaming prompt should render");
+        assert!(
+            sources.iter().all(|source| source.streaming),
+            "asking text that is still streaming must stay unselectable"
         );
     }
 
