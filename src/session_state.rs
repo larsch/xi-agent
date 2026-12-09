@@ -428,9 +428,9 @@ mod tests {
         // Display has user message + compaction marker.
         assert_eq!(state.display_messages().len(), 2);
         let compaction_msg = &state.display_messages()[1];
-        assert!(
-            compaction_msg.content.contains("compacted:"),
-            "compaction display message should contain 'compacted:'"
+        assert_eq!(
+            compaction_msg.display_fold_label.as_deref(),
+            Some("Session compacted to 5000 tokens")
         );
         assert!(!compaction_msg.include_in_llm);
     }

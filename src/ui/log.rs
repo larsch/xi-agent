@@ -473,6 +473,7 @@ fn message_render_fingerprint(msg: &Message) -> u64 {
     msg.thinking.hash(&mut h);
     msg.assistant_phase.hash(&mut h);
     msg.display_prefix.hash(&mut h);
+    msg.display_fold_label.hash(&mut h);
     msg.tool_name.hash(&mut h);
     if let Some(args) = &msg.tool_args {
         hash_json(&mut h, args);
@@ -521,10 +522,11 @@ fn render_fingerprint(messages: &[&Message], idx: usize) -> u64 {
 
 fn is_static_assistant_notice(msg: &Message) -> bool {
     matches!(msg.role, Role::Assistant)
-        && msg.thinking.as_deref().unwrap_or("").is_empty()
-        && msg.assistant_phase.is_none()
-        && msg.content.starts_with('[')
-        && msg.content.ends_with(']')
+        && (msg.display_fold_label.is_some()
+            || (msg.thinking.as_deref().unwrap_or("").is_empty()
+                && msg.assistant_phase.is_none()
+                && msg.content.starts_with('[')
+                && msg.content.ends_with(']')))
 }
 
 /// Push [`LineSource`] entries for all lines added since `prev_len`,
@@ -604,8 +606,8 @@ fn render_message_blocks(
     let mut ranges: Vec<(usize, usize, LogBlockKind, String)> = Vec::new();
     let mut truncated_thinking_blocks = HashSet::new();
 
-    match msg.role {
-        Role::User => {
+    match (&msg.role, &msg.display_fold_label) {
+        (Role::User, _) => {
             if msg.hidden {
                 return Vec::new();
             }
@@ -626,8 +628,30 @@ fn render_message_blocks(
                 msg_streaming,
             );
         }
-        Role::System => {}
-        Role::Assistant => {
+        (Role::System, _) => {}
+        (Role::Assistant, Some(label)) => {
+            lines.push(Line::raw(label.clone()));
+            if expanded_blocks.contains(&format!("message:{idx}:notice")) {
+                lines.extend(crate::markdown::render_with_theme(
+                    &msg.content,
+                    width,
+                    "",
+                    &theme.markdown,
+                ));
+            }
+            push_sources(
+                &mut sources,
+                &mut ranges,
+                &lines,
+                0,
+                idx,
+                LogBlockKind::AssistantMarkdown,
+                "notice",
+                0,
+                false,
+            );
+        }
+        (Role::Assistant, None) => {
             let thinking = msg.thinking.as_deref().unwrap_or("");
             let is_streaming_last = msg_streaming;
             let content = trim_assistant_block_edges(&msg.content);
@@ -748,7 +772,7 @@ fn render_message_blocks(
                 );
             }
         }
-        Role::ToolCall => {
+        (Role::ToolCall, _) => {
             let prev = lines.len();
             let block_id = format!("message:{idx}:tool");
             // A pending `ask_user` prompt blocks the turn until the user
@@ -818,7 +842,7 @@ fn render_message_blocks(
                 }
             }
         }
-        Role::ToolResult => {
+        (Role::ToolResult, _) => {
             // A result preceded by its tool call is rendered by that call above.
             if messages
                 .get(idx.saturating_sub(1))
@@ -861,13 +885,11 @@ fn render_message_blocks(
     // (the tool call + result pairing above produces two such ranges).
     let mut blocks: Vec<LogBlock> = Vec::new();
     for (start, end, kind, identity) in ranges {
-        // A completed block is clickable only when its rendered preview shows a
-        // truncation marker.  Without this check, clicking any completed block
-        // toggles expansion state (and can adjust the viewport) even though its
-        // visual content cannot change.
+        // Only make completed blocks clickable if toggling can change their content.
         let foldable = msg.tool_name.as_deref() != Some("ask_user")
             && !sources[start].streaming
-            && (expanded_blocks.contains(&identity)
+            && (msg.display_fold_label.is_some()
+                || expanded_blocks.contains(&identity)
                 || truncated_thinking_blocks.contains(&identity)
                 || lines[start..end].iter().any(is_truncation_marker));
         let truncation = TruncationMetadata {
@@ -2871,6 +2893,43 @@ mod tests {
             .find(|block| block.kind == LogBlockKind::AssistantThinking)
             .unwrap();
         assert!(long_thinking.foldable);
+    }
+
+    #[test]
+    fn compaction_notice_keeps_its_header_when_expanded() {
+        let mut msg = Message::assistant("## Goal\n\nKeep working");
+        let label = "Session compacted to 5123 tokens";
+        msg.display_fold_label = Some(label.into());
+        let render = |expanded: &HashSet<String>| {
+            build_log_layout_with_expansion(
+                std::slice::from_ref(&msg),
+                &[],
+                0,
+                true,
+                80,
+                &cfg(),
+                &Theme::default(),
+                &DisplayConfig::default(),
+                expanded,
+                &mut LogBlockCache::default(),
+            )
+        };
+        let collapsed = render(&HashSet::new());
+        let block = &collapsed.blocks[0];
+        assert_eq!(&*block.lines, &[Line::raw(label)]);
+        assert!(block.foldable);
+        assert!(!block.sources[0].streaming);
+
+        let expanded = render(&HashSet::from([block.identity.to_string()]));
+        let expanded = &expanded.blocks[0];
+        assert_eq!(expanded.identity, block.identity);
+        assert_eq!(expanded.lines[0], block.lines[0]);
+        assert!(expanded.foldable);
+        assert!(
+            expanded.lines[1..]
+                .iter()
+                .any(|line| line.to_string().contains("Keep working"))
+        );
     }
 
     #[test]

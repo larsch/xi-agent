@@ -358,8 +358,8 @@ provider returns a context-overflow-style error, the agent generates a
 structured summary of older history and appends a
 `SessionEvent::CompactionSummary` boundary. The LLM projection injects the
 most recent summary as a synthetic user message and excludes older events,
-while the display projection shows a visible `[compacted: Xk → Yk tokens]`
-marker.
+while the display projection shows a foldable `Session compacted to X tokens`
+notice with the summary as its body.
 
 Compaction uses two token measures:
 - provider-reported turn usage when available for trigger decisions

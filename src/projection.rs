@@ -296,17 +296,11 @@ fn push_display_message(msgs: &mut Vec<Message>, ev: &SessionEvent) {
         }
         SessionEvent::CompactionSummary {
             summary,
-            tokens_before,
             tokens_after,
             ..
         } => {
-            // Show a compact one-line marker in the UI; the full summary is
-            // sent to the LLM via project_llm_messages, not shown verbatim.
-            let tokens_before_k = tokens_before / 1_000;
-            let tokens_after_k = tokens_after / 1_000;
-            let label =
-                format!("[compacted: {tokens_before_k}k → {tokens_after_k}k tokens]\n\n{summary}");
-            let mut msg = Message::assistant(label);
+            let mut msg = Message::assistant(summary.clone());
+            msg.display_fold_label = Some(format!("Session compacted to {tokens_after} tokens"));
             msg.include_in_llm = false;
             msgs.push(msg);
         }
@@ -962,8 +956,11 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert!(!msgs[0].include_in_llm);
         assert!(!msgs[0].hidden);
-        assert!(msgs[0].content.contains("compacted:"));
-        assert!(msgs[0].content.contains("fix stuff"));
+        assert_eq!(
+            msgs[0].display_fold_label.as_deref(),
+            Some("Session compacted to 5000 tokens")
+        );
+        assert_eq!(msgs[0].content, "## Goal\nfix stuff");
     }
 
     #[test]
