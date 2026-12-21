@@ -201,7 +201,10 @@ async fn run_agent_loop_inner(
             messages,
             tool_defs.clone(),
             sink,
-            overflow_retry_remaining,
+            turn::TurnRequestMetadata {
+                model: &config.current_model,
+                overflow_retry_remaining,
+            },
             loop_support::HookDispatchContext {
                 hooks: &config.hooks,
                 hook_ipc: &config.hook_ipc,
@@ -220,9 +223,23 @@ async fn run_agent_loop_inner(
                 return;
             }
 
-            turn::TurnOutcome::Error(e) => {
-                let error_message = e.message.clone();
-                lifecycle::on_error(config, sink, &error_message, e).await;
+            turn::TurnOutcome::Error {
+                error,
+                diagnostics,
+                partial_content,
+                partial_thinking,
+            } => {
+                let error_message = error.message.clone();
+                lifecycle::on_error(
+                    config,
+                    sink,
+                    &error_message,
+                    error,
+                    diagnostics,
+                    partial_content,
+                    partial_thinking,
+                )
+                .await;
                 return;
             }
 
@@ -238,6 +255,9 @@ async fn run_agent_loop_inner(
                         "Tool call was indicated but not completed \
                          (response may have been truncated).",
                     ),
+                    Box::default(),
+                    String::new(),
+                    None,
                 )
                 .await;
                 return;
@@ -287,7 +307,15 @@ async fn run_agent_loop_inner(
                             sink,
                             &compaction_error.message,
                         );
-                        send_agent_event(sink, AgentEvent::Error(e));
+                        send_agent_event(
+                            sink,
+                            AgentEvent::Error {
+                                error: e,
+                                diagnostics: Box::default(),
+                                partial_content: String::new(),
+                                partial_thinking: None,
+                            },
+                        );
                         return;
                     }
                 }

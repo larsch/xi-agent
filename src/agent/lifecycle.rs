@@ -25,11 +25,19 @@ pub(crate) async fn on_error(
     sink: &dyn AgentEventSink,
     message: &str,
     error: crate::llm::ProviderError,
+    diagnostics: Box<crate::session_event::TurnFailureDiagnostics>,
+    partial_content: String,
+    partial_thinking: Option<String>,
 ) {
     let payload = crate::hooks::ipc_on_error_payload(message, None, None);
     let json = crate::hooks::on_error_json(message, None, None);
     run_hook(config, HookPoint::OnError, Some(payload), Some(json)).await;
-    sink.emit(AgentEvent::Error(error));
+    sink.emit(AgentEvent::Error {
+        error,
+        diagnostics,
+        partial_content,
+        partial_thinking,
+    });
 }
 
 async fn run_hook(

@@ -268,7 +268,7 @@ async fn run_print_mode_loop(
                 println!(); // final newline after streamed output
                 return 0;
             }
-            AgentEvent::Error(e) => {
+            AgentEvent::Error { error: e, .. } => {
                 // Reactive 401 handling: refresh the token once and retry.
                 if e.kind == llm::ProviderErrorKind::Unauthorized
                     && provider_supports_token_refresh(ctx.name)
@@ -435,7 +435,7 @@ async fn run_print_mode_loop_inner(
                 println!();
                 return 0;
             }
-            AgentEvent::Error(e) => {
+            AgentEvent::Error { error: e, .. } => {
                 let rendered = format_provider_error_for_display(provider_label, &e);
                 eprintln!("error: {rendered}");
                 return 1;

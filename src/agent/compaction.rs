@@ -251,7 +251,8 @@ fn build_units(events: &[SessionEvent]) -> Vec<Unit> {
                 });
                 idx += 1;
             }
-            SessionEvent::TurnError { .. }
+            SessionEvent::FailedTurn { .. }
+            | SessionEvent::TurnError { .. }
             | SessionEvent::LoopInterrupted { .. }
             | SessionEvent::EnvironmentNotification { .. }
             | SessionEvent::CompactionSummary { .. }
@@ -421,6 +422,11 @@ fn serialize_events_for_summary(events: &[SessionEvent]) -> String {
                     out.push_str(".\\n");
                 }
                 out.push_str("\\n");
+            }
+            SessionEvent::FailedTurn { error, .. } => {
+                out.push_str("[failed-turn]\n");
+                out.push_str(error);
+                out.push_str("\n\n");
             }
             SessionEvent::TurnError { message, .. } => {
                 out.push_str("[turn-error]\n");

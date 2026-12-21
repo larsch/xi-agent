@@ -29,6 +29,10 @@ pub struct ProviderError {
     pub source: String,
     /// Original provider/body message, preserved as-is.
     pub message: String,
+    /// Provider-supplied error code, when present in the response.
+    pub code: Option<String>,
+    /// Provider response/request identifier, when exposed by the API.
+    pub request_id: Option<String>,
 }
 
 impl ProviderError {
@@ -43,6 +47,8 @@ impl ProviderError {
             status_code,
             source: source.into(),
             message: message.into(),
+            code: None,
+            request_id: None,
         }
     }
 

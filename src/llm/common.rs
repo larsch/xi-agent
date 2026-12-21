@@ -146,6 +146,8 @@ pub fn map_http_error(
             status_code: Some(status.as_u16()),
             source: provider.to_string(),
             message: body,
+            code: None,
+            request_id: None,
         },
     }
 }
@@ -182,12 +184,20 @@ pub async fn send_streaming_request(
 
     if !response.status().is_success() {
         let status = response.status();
+        let request_id = response
+            .headers()
+            .get("x-request-id")
+            .or_else(|| response.headers().get("openai-request-id"))
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let text = response.text().await.unwrap_or_default();
         let preview: String = text.chars().take(1000).collect();
         log::warn!(
             "{provider_name} api error: status={status} connect_and_headers_ms={elapsed_ms} body={preview}"
         );
-        return Err(map_http_error(provider_name, status, text));
+        let mut error = map_http_error(provider_name, status, text);
+        error.request_id = request_id;
+        return Err(error);
     }
 
     log::debug!(

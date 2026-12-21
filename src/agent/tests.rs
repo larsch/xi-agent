@@ -647,15 +647,38 @@ async fn steering_after_streamed_text_is_consumed_after_turn_end() {
 #[tokio::test]
 async fn agent_loop_stream_error_is_reported() {
     use crate::llm::ProviderError;
-    let err = ProviderError::other("test", "boom");
-    let provider = MockProvider::new(vec![vec![LlmEvent::Error(err.clone())]]);
+    let mut err = ProviderError::other("test", "boom");
+    err.code = Some("E42".to_string());
+    err.request_id = Some("req_1".to_string());
+    let provider = MockProvider::new(vec![vec![
+        LlmEvent::Token {
+            text: "partial".to_string(),
+            phase: AssistantPhase::Unknown,
+        },
+        LlmEvent::Error(err.clone()),
+    ]]);
     let events = run_and_collect(provider).await;
 
-    assert!(
-        matches!(events.last().unwrap(), AgentEvent::Error(e) if e.message == "boom"),
-        "expected Error with 'boom' message as last event, got: {:?}",
-        events.last()
-    );
+    let Some(AgentEvent::Error {
+        error,
+        diagnostics,
+        partial_content,
+        partial_thinking,
+    }) = events.last()
+    else {
+        panic!("expected Error as last event, got: {:?}", events.last());
+    };
+    assert_eq!(error.message, "boom");
+    assert_eq!(partial_content, "partial");
+    assert!(partial_thinking.is_none());
+    assert_eq!(diagnostics.provider_source, "test");
+    assert_eq!(diagnostics.model, "gpt-4o");
+    assert_eq!(diagnostics.text_delta_count, 1);
+    assert_eq!(diagnostics.text_bytes, 7);
+    assert_eq!(diagnostics.request_id.as_deref(), Some("req_1"));
+    assert_eq!(diagnostics.error_code.as_deref(), Some("E42"));
+    assert_eq!(diagnostics.request_fingerprint.len(), 64);
+    assert!(diagnostics.request_bytes > 0);
 }
 
 #[tokio::test]
@@ -1390,7 +1413,7 @@ async fn disabled_auto_compaction_does_not_retry_context_overflow() {
     assert!(
         events
             .iter()
-            .any(|event| matches!(event, AgentEvent::Error(_)))
+            .any(|event| matches!(event, AgentEvent::Error { .. }))
     );
     assert!(
         !events

@@ -699,11 +699,7 @@ impl App {
             return;
         }
 
-        // Pop trailing TurnError from committed session events if present.
-        if let Some(ss) = self.session.session_state.as_mut() {
-            ss.pop_trailing_turn_error();
-        }
-
+        // Failed attempts remain in the durable session record on retry.
         // Pop the trailing error notice if present.
         if let Some(last) = self.session.live_turn.notices.last()
             && last.role == Role::Assistant

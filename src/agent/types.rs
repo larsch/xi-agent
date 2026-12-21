@@ -573,7 +573,12 @@ pub enum AgentEvent {
     /// The preceding `TurnEnd`, when present, commits any partial turn.
     Cancelled,
     /// The agent loop encountered a fatal error from the LLM provider.
-    Error(crate::llm::ProviderError),
+    Error {
+        error: crate::llm::ProviderError,
+        diagnostics: Box<crate::session_event::TurnFailureDiagnostics>,
+        partial_content: String,
+        partial_thinking: Option<String>,
+    },
 }
 
 // ── Agent loop configuration ──────────────────────────────────────────────────

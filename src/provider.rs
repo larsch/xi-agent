@@ -61,6 +61,22 @@ fn classify_copilot_route(model: &str) -> CopilotApiRoute {
     }
 }
 
+/// Describe the actual Copilot transport selected for a model. For other
+/// providers, identify the configured API type without implying that it is an
+/// independently resolved endpoint route.
+pub fn diagnostic_api_route(instance: &ProviderInstance, model: &str) -> String {
+    if instance.backend_preset == BackendPreset::Copilot {
+        return match classify_copilot_route(model) {
+            CopilotApiRoute::OpenAiResponses => "openai-responses (/v1/responses)".to_string(),
+            CopilotApiRoute::OpenAiChatCompletions => {
+                "openai-chat-completions (/chat/completions)".to_string()
+            }
+            CopilotApiRoute::AnthropicMessages => "anthropic-messages (/v1/messages)".to_string(),
+        };
+    }
+    format!("configured: {}", instance.api_type.label())
+}
+
 /// Detect whether a base URL belongs to the DeepSeek API.
 ///
 /// DeepSeek uses its own `thinking` parameter (`{"type": "enabled"}`)
@@ -333,7 +349,7 @@ pub fn build_provider_for_instance(
 mod tests {
     use super::{
         CopilotApiRoute, ThinkingSupport, build_provider_for_instance, classify_copilot_route,
-        thinking_support_for_instance,
+        diagnostic_api_route, thinking_support_for_instance,
     };
     use crate::auth::types::{AuthFile, ProviderCredentials};
     use crate::config::XiConfig;
@@ -372,6 +388,32 @@ mod tests {
                 "unexpected route for {model}"
             );
         }
+    }
+
+    #[test]
+    fn copilot_diagnostic_route_reports_selected_transport_not_configured_api_type() {
+        let mut instance = ProviderInstance::new("copilot", BackendPreset::Copilot);
+        instance.api_type = ApiType::OpenAiCompatible;
+
+        assert_eq!(
+            diagnostic_api_route(&instance, "gpt-6-luna"),
+            "openai-responses (/v1/responses)"
+        );
+        assert_eq!(
+            diagnostic_api_route(&instance, "claude-sonnet-4.5"),
+            "anthropic-messages (/v1/messages)"
+        );
+        assert_eq!(
+            diagnostic_api_route(&instance, "__chat_model__"),
+            "openai-chat-completions (/chat/completions)"
+        );
+
+        let mut openai = ProviderInstance::new("openai", BackendPreset::OpenAi);
+        openai.api_type = ApiType::OpenAiCompatible;
+        assert_eq!(
+            diagnostic_api_route(&openai, "gpt-4o"),
+            "configured: OpenAI-compatible"
+        );
     }
 
     #[test]

@@ -58,6 +58,7 @@ enum OutputItem {
 
 #[derive(Deserialize)]
 struct CodexResponse {
+    id: Option<String>,
     usage: Option<CodexUsage>,
     error: Option<CodexError>,
 }
@@ -104,6 +105,8 @@ impl From<CodexUsage> for UsageStats {
 #[derive(Deserialize)]
 struct CodexError {
     message: Option<String>,
+    code: Option<String>,
+    r#type: Option<String>,
 }
 
 // ── Provider ──────────────────────────────────────────────────────────────────
@@ -260,6 +263,15 @@ impl CodexProvider {
                 Err(e) => { yield LlmEvent::Error(e); return; }
             };
 
+            // Prefer the response header, but keep the response id from a
+            // failed payload as a fallback when the proxy omits the header.
+            let header_request_id = response
+                .headers()
+                .get("x-request-id")
+                .or_else(|| response.headers().get("openai-request-id"))
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+
             // Track pending function calls keyed by item id.
             let mut pending_calls: HashMap<String, PendingCall> = HashMap::new();
             let mut current_call_item_id: Option<String> = None;
@@ -273,7 +285,9 @@ impl CodexProvider {
                 let ev: CodexEvent = match serde_json::from_str(data) {
                     Ok(v) => v,
                     Err(e) => {
-                        events.push(LlmEvent::Error(ProviderError::other("Codex", format!("Parse error: {e}"))));
+                        let mut error = ProviderError::other("Codex", format!("Parse error: {e}"));
+                        error.request_id = header_request_id.clone();
+                        events.push(LlmEvent::Error(error));
                         return StreamControl::Done;
                     }
                 };
@@ -335,13 +349,15 @@ impl CodexProvider {
                                 events.push(LlmEvent::ToolCall { id: call_id, name, args });
                             }
                             Err(e) => {
-                                events.push(LlmEvent::Error(ProviderError::other(
+                                let mut error = ProviderError::other(
                                     "Codex",
                                     format!(
                                         "failed to parse JSON arguments for tool call '{}': {e}",
                                         name,
                                     ),
-                                )));
+                                );
+                                error.request_id = header_request_id.clone();
+                                events.push(LlmEvent::Error(error));
                                 return StreamControl::Done;
                             }
                         }
@@ -362,18 +378,34 @@ impl CodexProvider {
                     }
 
                     CodexEvent::ResponseFailed { response } => {
-                        let msg = response
-                            .and_then(|r| r.error)
-                            .and_then(|e| e.message)
+                        let request_id = response
+                            .as_ref()
+                            .and_then(|r| r.id.clone())
+                            .or_else(|| header_request_id.clone());
+                        let error = response.and_then(|r| r.error);
+                        let msg = error
+                            .as_ref()
+                            .and_then(|e| e.message.clone())
                             .unwrap_or_else(|| "Codex response failed".to_string());
-                        events.push(LlmEvent::Error(ProviderError::other("Codex", msg)));
+                        let code = error
+                            .as_ref()
+                            .and_then(|e| e.code.clone().or_else(|| e.r#type.clone()));
+                        let mut error = ProviderError::other("Codex", msg);
+                        error.code = code;
+                        error.request_id = request_id;
+                        events.push(LlmEvent::Error(error));
                         return StreamControl::Done;
                     }
                     CodexEvent::Error { message, code } => {
                         let msg = message
-                            .or(code)
+                            .clone()
+                            .or_else(|| code.clone())
                             .unwrap_or_else(|| "Unknown error".to_string());
-                        events.push(LlmEvent::Error(ProviderError::other("Codex", format!("Codex error: {msg}"))));
+                        let mut error =
+                            ProviderError::other("Codex", format!("Codex error: {msg}"));
+                        error.code = code;
+                        error.request_id = header_request_id.clone();
+                        events.push(LlmEvent::Error(error));
                         return StreamControl::Done;
                     }
 
@@ -669,14 +701,19 @@ mod tests {
     }
 
     #[test]
-    fn response_failed_parses_error_message() {
-        let ev =
-            parse(r#"{"type":"response.failed","response":{"error":{"message":"Rate limited"}}}"#);
+    fn response_failed_parses_error_message_and_metadata() {
+        let ev = parse(
+            r#"{"type":"response.failed","response":{"id":"resp_123","error":{"message":"Rate limited","code":"rate_limit_exceeded","type":"invalid_request_error"}}}"#,
+        );
         let CodexEvent::ResponseFailed { response } = ev else {
             panic!()
         };
-        let msg = response.unwrap().error.unwrap().message.unwrap();
-        assert_eq!(msg, "Rate limited");
+        let response = response.unwrap();
+        assert_eq!(response.id.as_deref(), Some("resp_123"));
+        let error = response.error.unwrap();
+        assert_eq!(error.message.as_deref(), Some("Rate limited"));
+        assert_eq!(error.code.as_deref(), Some("rate_limit_exceeded"));
+        assert_eq!(error.r#type.as_deref(), Some("invalid_request_error"));
     }
 
     #[test]

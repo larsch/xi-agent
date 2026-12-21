@@ -336,7 +336,12 @@ impl App {
             AgentEvent::FinalResponse { text } => self.notify_agent_loop_halt(&text),
             AgentEvent::Done => self.on_agent_done(),
             AgentEvent::Cancelled => self.on_agent_cancelled(),
-            AgentEvent::Error(e) => self.on_agent_error(e),
+            AgentEvent::Error {
+                error,
+                diagnostics,
+                partial_content,
+                partial_thinking,
+            } => self.on_agent_error(error, diagnostics, partial_content, partial_thinking),
         }
     }
 
@@ -864,7 +869,14 @@ impl App {
         }
     }
 
-    fn on_agent_error(&mut self, e: crate::llm::ProviderError) {
+    fn on_agent_error(
+        &mut self,
+        e: crate::llm::ProviderError,
+        diagnostics: Box<crate::session_event::TurnFailureDiagnostics>,
+        partial_content: String,
+        partial_thinking: Option<String>,
+    ) {
+        let mut diagnostics = *diagnostics;
         self.end_agent_turn();
         self.runtime.clear_agent_handle();
 
@@ -902,14 +914,41 @@ impl App {
                 &self.provider.instances,
             );
             let rendered = format_provider_error_for_display(&provider_label, &e);
-            // Discard any partially accumulated assistant/tool events
-            // and append a TurnError instead. Provider errors are already
-            // shown in the output area via the committed TurnError, so do not
-            // also keep them as persistent status/notices.
+            diagnostics.provider = self.provider.current_instance.id.clone();
+            diagnostics.api_route = crate::provider::diagnostic_api_route(
+                &self.provider.current_instance,
+                &self.provider.current_model,
+            );
+            if diagnostics.model.is_empty() {
+                diagnostics.model = self.provider.current_model.clone();
+            }
+            if diagnostics.provider_source.is_empty() {
+                diagnostics.provider_source = e.source.clone();
+            }
+            if diagnostics.error_code.is_none() {
+                diagnostics.error_code = e.code.clone();
+            }
+            if diagnostics.request_id.is_none() {
+                diagnostics.request_id = e.request_id.clone();
+            }
+            diagnostics.status_code = diagnostics.status_code.or(e.status_code);
+            // Retain the partial streamed response and safe diagnostics with the
+            // failure, while clearing uncommitted tool batches. The failed
+            // attempt stays out of the LLM projection and remains visible.
+            let partial_content = if partial_content.is_empty() {
+                self.session.live_turn.assistant_content.clone()
+            } else {
+                partial_content
+            };
+            let partial_thinking =
+                partial_thinking.or_else(|| self.session.live_turn.assistant_thinking.clone());
             self.session.pending_turn_events.clear();
             self.session.live_turn.clear_turn();
-            self.append_event_immediate(SessionEvent::TurnError {
-                message: format!("[Error: {rendered}]"),
+            self.append_event_immediate(SessionEvent::FailedTurn {
+                partial_content,
+                partial_thinking,
+                error: rendered,
+                diagnostics,
                 timestamp: Self::now_ts(),
             });
             self.persist_messages();

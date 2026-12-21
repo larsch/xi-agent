@@ -33,7 +33,8 @@
 //!   turn — buffered in memory and appended as a single batch when the full
 //!   turn completes.  [`ToolCall`] is never written without its matching
 //!   [`ToolResult`].
-//! - [`TurnError`] — appended when a turn fails.
+//! - [`FailedTurn`] — appended when a turn fails, retaining partial output and
+//!   non-content diagnostics; legacy [`TurnError`] events remain readable.
 //! - [`ModelChanged`], [`ThinkingLevelChanged`] — appended immediately.
 //! - [`CompactionSummary`] — appended when the compaction summary is fully
 //!   generated (phase 2).
@@ -42,6 +43,7 @@
 //! [`AssistantMessage`]: SessionEvent::AssistantMessage
 //! [`ToolCall`]: SessionEvent::ToolCall
 //! [`ToolResult`]: SessionEvent::ToolResult
+//! [`FailedTurn`]: SessionEvent::FailedTurn
 //! [`TurnError`]: SessionEvent::TurnError
 //! [`ModelChanged`]: SessionEvent::ModelChanged
 //! [`ThinkingLevelChanged`]: SessionEvent::ThinkingLevelChanged
@@ -102,6 +104,41 @@ where
     } else {
         name
     })
+}
+
+/// Non-content metadata retained for diagnosing a failed model attempt.
+/// The fingerprint is SHA-256 over the assembled chat messages and tool
+/// definitions; prompt text itself is not duplicated here.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TurnFailureDiagnostics {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub provider_source: String,
+    #[serde(default)]
+    pub api_route: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub request_fingerprint: String,
+    #[serde(default)]
+    pub request_bytes: usize,
+    #[serde(default)]
+    pub text_delta_count: usize,
+    #[serde(default)]
+    pub text_bytes: usize,
+    #[serde(default)]
+    pub thinking_delta_count: usize,
+    #[serde(default)]
+    pub thinking_bytes: usize,
+    #[serde(default)]
+    pub tool_delta_count: usize,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub status_code: Option<u16>,
 }
 
 /// A single durable event in the session log.
@@ -190,11 +227,23 @@ pub enum SessionEvent {
         timestamp: u64,
     },
 
-    /// A provider/API-level error that terminated a turn.
+    /// A provider/API-level error that terminated a turn, with the partial
+    /// assistant output and request diagnostics retained for transparency.
+    /// Neither the partial response nor diagnostics are included in the LLM
+    /// projection; the partial response is display-only and marked incomplete.
+    FailedTurn {
+        partial_content: String,
+        partial_thinking: Option<String>,
+        error: String,
+        diagnostics: TurnFailureDiagnostics,
+        timestamp: u64,
+    },
+
+    /// A legacy provider/API-level error event without partial output or
+    /// diagnostics. New failures are stored as [`FailedTurn`].
     ///
     /// Not included in the LLM projection — the model does not see it.
-    /// Shown in the UI and export so the user knows what went wrong on
-    /// resume.
+    /// Shown in the UI and export so the user knows what went wrong on resume.
     TurnError { message: String, timestamp: u64 },
 
     /// The agent loop was finally stopped by a user-requested interruption.
@@ -433,6 +482,57 @@ mod tests {
     }
 
     #[test]
+    fn failed_turn_round_trips_with_partial_output_and_diagnostics() {
+        let ev = SessionEvent::FailedTurn {
+            partial_content: "partial answer".to_string(),
+            partial_thinking: Some("partial reasoning".to_string()),
+            error: "[Error: Codex error: Invalid prompt]".to_string(),
+            diagnostics: TurnFailureDiagnostics {
+                provider: "copilot".to_string(),
+                provider_source: "Codex".to_string(),
+                api_route: "OpenAI Responses".to_string(),
+                model: "gpt-5".to_string(),
+                request_fingerprint: "abc123".to_string(),
+                request_bytes: 42,
+                text_delta_count: 2,
+                text_bytes: 14,
+                thinking_delta_count: 1,
+                thinking_bytes: 16,
+                tool_delta_count: 0,
+                request_id: Some("req_1".to_string()),
+                error_code: Some("invalid_prompt".to_string()),
+                status_code: Some(400),
+            },
+            timestamp: ts(),
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        let decoded: SessionEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            decoded,
+            SessionEvent::FailedTurn {
+                ref partial_content,
+                ref partial_thinking,
+                ref error,
+                ref diagnostics,
+                ..
+            } if partial_content == "partial answer"
+                && partial_thinking.as_deref() == Some("partial reasoning")
+                && error == "[Error: Codex error: Invalid prompt]"
+                && diagnostics.provider == "copilot"
+                && diagnostics.model == "gpt-5"
+                && diagnostics.request_id.as_deref() == Some("req_1")
+                && diagnostics.error_code.as_deref() == Some("invalid_prompt")
+        ));
+    }
+
+    #[test]
+    fn legacy_failed_turn_diagnostics_default_optional_fields() {
+        let json = r#"{"type":"failed_turn","partial_content":"","partial_thinking":null,"error":"err","diagnostics":{},"timestamp":1713000000}"#;
+        let decoded: SessionEvent = serde_json::from_str(json).unwrap();
+        assert!(matches!(decoded, SessionEvent::FailedTurn { .. }));
+    }
+
+    #[test]
     fn loop_interrupted_round_trips() {
         let ev = SessionEvent::LoopInterrupted {
             message: "Agent loop interrupted by user request".to_string(),
@@ -571,6 +671,16 @@ mod tests {
                     timestamp: ts(),
                 },
                 "tool_result",
+            ),
+            (
+                SessionEvent::FailedTurn {
+                    partial_content: String::new(),
+                    partial_thinking: None,
+                    error: String::new(),
+                    diagnostics: TurnFailureDiagnostics::default(),
+                    timestamp: ts(),
+                },
+                "failed_turn",
             ),
             (
                 SessionEvent::TurnError {

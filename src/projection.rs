@@ -24,7 +24,7 @@
 //! (new sessions) and the legacy fallback (post-summary tail only) are handled.
 
 use crate::{
-    llm::{Message, Role},
+    llm::{AssistantPhase, Message, Role},
     session_event::SessionEvent,
 };
 
@@ -172,7 +172,8 @@ fn push_llm_message(msgs: &mut Vec<Message>, ev: &SessionEvent) {
             msgs.push(Message::user(content));
         }
         // Not sent to the LLM.
-        SessionEvent::TurnError { .. }
+        SessionEvent::FailedTurn { .. }
+        | SessionEvent::TurnError { .. }
         | SessionEvent::LoopInterrupted { .. }
         | SessionEvent::CompactionSummary { .. }
         | SessionEvent::ModelChanged { .. }
@@ -199,6 +200,7 @@ fn push_llm_message(msgs: &mut Vec<Message>, ev: &SessionEvent) {
 /// | `AssistantMessage` | `Role::Assistant` (with thinking, phase) |
 /// | `ToolCall` | `Role::ToolCall` |
 /// | `ToolResult` | `Role::ToolResult` (with display_range) |
+/// | `FailedTurn` | Optional incomplete `Role::Assistant` plus visible error, `include_in_llm = false` |
 /// | `TurnError` | `Role::Assistant`, visible, `include_in_llm = false` |
 /// | `CompactionSummary` | `Role::Assistant`, visible, `include_in_llm = false` |
 /// | `ModelChanged` | `Role::Assistant`, hidden, `include_in_llm = false` |
@@ -279,10 +281,56 @@ fn push_display_message(msgs: &mut Vec<Message>, ev: &SessionEvent) {
             msg.include_in_llm = false;
             msgs.push(msg);
         }
+        SessionEvent::FailedTurn {
+            partial_content,
+            partial_thinking,
+            error,
+            diagnostics,
+            ..
+        } => {
+            if !partial_content.is_empty() || partial_thinking.is_some() {
+                let mut partial = Message::assistant(partial_content.clone());
+                partial.thinking = partial_thinking.clone();
+                partial.assistant_phase = Some(AssistantPhase::Provisional);
+                partial.display_prefix = Some("🟠 partial · ".to_string());
+                partial.include_in_llm = false;
+                msgs.push(partial);
+            }
+            let mut detail = format!("[Error: {error}]");
+            let summary = format!(
+                "\n[attempt: provider={} source={} api={} model={} bytes={} fingerprint={} deltas(text={}, thinking={}, tool={}){}{}{}]",
+                diagnostics.provider,
+                diagnostics.provider_source,
+                diagnostics.api_route,
+                diagnostics.model,
+                diagnostics.request_bytes,
+                diagnostics.request_fingerprint,
+                diagnostics.text_delta_count,
+                diagnostics.thinking_delta_count,
+                diagnostics.tool_delta_count,
+                diagnostics
+                    .status_code
+                    .map(|status| format!(" status={status}"))
+                    .unwrap_or_default(),
+                diagnostics
+                    .request_id
+                    .as_ref()
+                    .map(|id| format!(" request_id={id}"))
+                    .unwrap_or_default(),
+                diagnostics
+                    .error_code
+                    .as_ref()
+                    .map(|code| format!(" code={code}"))
+                    .unwrap_or_default(),
+            );
+            detail.push_str(&summary);
+            let mut msg = Message::assistant(detail);
+            msg.display_prefix = Some("🚨 ".to_string());
+            msg.include_in_llm = false;
+            msgs.push(msg);
+        }
         SessionEvent::TurnError { message, .. } => {
-            // Visible in the UI so the user knows what happened on resume,
-            // but not forwarded to the LLM. The indicator is display metadata,
-            // not part of the durable message text.
+            // Legacy failures remain visible, but are never forwarded to the LLM.
             let mut msg = Message::assistant(message.clone());
             msg.display_prefix = Some("🚨 ".to_string());
             msg.include_in_llm = false;
@@ -930,6 +978,56 @@ mod tests {
         assert_eq!(msgs[0].display_prefix.as_deref(), Some("🚨 "));
         assert!(!msgs[0].include_in_llm);
         assert!(!msgs[0].hidden);
+    }
+
+    #[test]
+    fn display_failed_turn_shows_partial_and_diagnostics_but_not_llm() {
+        let events = vec![
+            user_ev("hello"),
+            SessionEvent::FailedTurn {
+                partial_content: "partial answer".to_string(),
+                partial_thinking: Some("thinking".to_string()),
+                error: "Codex error: invalid prompt".to_string(),
+                diagnostics: crate::session_event::TurnFailureDiagnostics {
+                    provider: "copilot".to_string(),
+                    provider_source: "Codex".to_string(),
+                    api_route: "OpenAI Responses".to_string(),
+                    model: "gpt-5".to_string(),
+                    request_fingerprint: "fingerprint".to_string(),
+                    request_bytes: 123,
+                    text_delta_count: 2,
+                    text_bytes: 14,
+                    thinking_delta_count: 1,
+                    thinking_bytes: 8,
+                    tool_delta_count: 0,
+                    request_id: Some("req_1".to_string()),
+                    error_code: Some("invalid_prompt".to_string()),
+                    status_code: Some(400),
+                },
+                timestamp: ts(),
+            },
+        ];
+
+        let display = project_display_messages(&events);
+        assert_eq!(display.len(), 3);
+        assert_eq!(display[1].content, "partial answer");
+        assert_eq!(display[1].thinking.as_deref(), Some("thinking"));
+        assert_eq!(
+            display[1].assistant_phase,
+            Some(AssistantPhase::Provisional)
+        );
+        assert_eq!(display[1].display_prefix.as_deref(), Some("🟠 partial · "));
+        assert!(!display[1].include_in_llm);
+        assert!(display[2].content.contains("Codex error: invalid prompt"));
+        assert!(display[2].content.contains("provider=copilot"));
+        assert!(display[2].content.contains("fingerprint=fingerprint"));
+        assert!(display[2].content.contains("request_id=req_1"));
+        assert!(display[2].content.contains("code=invalid_prompt"));
+        assert!(!display[2].include_in_llm);
+
+        let llm = project_llm_messages(&events);
+        assert_eq!(llm.len(), 1);
+        assert_eq!(llm[0].role, Role::User);
     }
 
     #[test]

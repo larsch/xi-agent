@@ -11,6 +11,11 @@ response, tool call, tool result, and compaction summary.
 Each session holds two read models derived from the event log: a **display
 projection** for TUI rendering and an **LLM projection** for model input.
 
+A failed model invocation is recorded as a `failed_turn` event, including any
+partial assistant output and request diagnostics. The partial output and error
+are visible in the display projection but excluded from the LLM projection.
+Retrying leaves the failed attempt in the event log and adds a new attempt.
+
 ## Agent loop
 
 The overarching process started by `run_agent_loop()` per user message

@@ -3959,7 +3959,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_error_clears_live_turn_and_commits_turn_error_event() {
+    fn provider_error_clears_live_turn_and_commits_failed_turn_event_with_partial() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("session.jsonl");
         let mut app = make_app();
@@ -3978,12 +3978,26 @@ mod tests {
                 timestamp: 1,
             });
 
-        app.apply_agent_event(crate::agent::types::AgentEvent::Error(ProviderError {
-            message: "boom".to_string(),
-            kind: crate::llm::ProviderErrorKind::Other,
-            status_code: None,
-            source: "test".to_string(),
-        }));
+        app.apply_agent_event(crate::agent::types::AgentEvent::Error {
+            error: ProviderError {
+                message: "boom".to_string(),
+                kind: crate::llm::ProviderErrorKind::Other,
+                status_code: None,
+                source: "test".to_string(),
+                code: None,
+                request_id: None,
+            },
+            diagnostics: Box::new(crate::session_event::TurnFailureDiagnostics {
+                provider: "copilot".to_string(),
+                provider_source: "Codex".to_string(),
+                model: "gpt-5".to_string(),
+                request_fingerprint: "abc".to_string(),
+                request_bytes: 17,
+                ..Default::default()
+            }),
+            partial_content: "partial".to_string(),
+            partial_thinking: Some("partial thought".to_string()),
+        });
 
         assert!(app.session.live_turn.assistant_content.is_empty());
         assert!(app.session.pending_turn_events.is_empty());
@@ -3998,14 +4012,95 @@ mod tests {
             .as_ref()
             .expect("session state")
             .events();
-        let turn_errors: Vec<_> = events
+        let failed_turns: Vec<_> = events
             .iter()
-            .filter(|e| matches!(e, crate::session_event::SessionEvent::TurnError { .. }))
+            .filter_map(|e| match e {
+                crate::session_event::SessionEvent::FailedTurn {
+                    partial_content,
+                    partial_thinking,
+                    error,
+                    diagnostics,
+                    ..
+                } => Some((partial_content, partial_thinking, error, diagnostics)),
+                _ => None,
+            })
             .collect();
-        assert_eq!(
-            turn_errors.len(),
-            1,
-            "TurnError should be committed exactly once"
+        assert_eq!(failed_turns.len(), 1);
+        assert_eq!(failed_turns[0].0, "partial");
+        assert_eq!(failed_turns[0].1.as_deref(), Some("partial thought"));
+        assert!(failed_turns[0].2.contains("boom"));
+        assert_eq!(failed_turns[0].3.provider, "openai");
+        assert_eq!(failed_turns[0].3.model, "gpt-5");
+        assert_eq!(failed_turns[0].3.request_fingerprint, "abc");
+    }
+
+    #[tokio::test]
+    async fn retry_preserves_failed_turn_and_error_entry() {
+        use crate::session_event::TurnFailureDiagnostics;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("session.jsonl");
+        let mut app = make_app();
+        app.session.session_state = Some(crate::session_state::SessionState::from_event_log(
+            crate::event_log::EventLog::load(&path).expect("load event log"),
+        ));
+        app.append_event_immediate(crate::session_event::SessionEvent::FailedTurn {
+            partial_content: "partial answer".to_string(),
+            partial_thinking: None,
+            error: "policy rejected prompt".to_string(),
+            diagnostics: TurnFailureDiagnostics {
+                provider: "copilot".to_string(),
+                provider_source: "Codex".to_string(),
+                api_route: "OpenAI Responses".to_string(),
+                model: "gpt-5".to_string(),
+                request_fingerprint: "fingerprint".to_string(),
+                request_bytes: 100,
+                ..Default::default()
+            },
+            timestamp: 1,
+        });
+
+        let provider = std::sync::Arc::new(crate::llm::test_provider::TestProvider::new())
+            as crate::app::DynProvider;
+        app.retry_last_request(&provider);
+        if let Some(handle) = app.runtime.take_agent_task() {
+            handle.abort();
+        }
+
+        let events = app
+            .session
+            .session_state
+            .as_ref()
+            .expect("session state")
+            .events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                crate::session_event::SessionEvent::FailedTurn {
+                    partial_content,
+                    error,
+                    ..
+                } if partial_content == "partial answer" && error == "policy rejected prompt"
+            )),
+            "retrying must preserve the failed-turn event"
+        );
+        let display = app
+            .session
+            .session_state
+            .as_ref()
+            .expect("session state")
+            .display_messages();
+        assert!(
+            display
+                .iter()
+                .any(|message| message.content.contains("policy rejected prompt")),
+            "retrying must not remove the visible error entry"
+        );
+        assert!(
+            display
+                .iter()
+                .any(|message| message.content == "partial answer"),
+            "retrying must not remove the partial response"
         );
     }
 
@@ -5150,9 +5245,12 @@ mod tests {
         app.runtime.abort_stage = crate::agent::CancelLevel::HardAbort;
         app.runtime.queued_steering = vec!["queued before error".into()];
 
-        app.apply_agent_event(crate::agent::types::AgentEvent::Error(
-            ProviderError::other("test", "cancelled"),
-        ));
+        app.apply_agent_event(crate::agent::types::AgentEvent::Error {
+            error: ProviderError::other("test", "cancelled"),
+            diagnostics: Box::default(),
+            partial_content: String::new(),
+            partial_thinking: None,
+        });
 
         assert_eq!(app.session.drafts, ["queued before error"]);
         assert!(app.runtime.queued_steering.is_empty());

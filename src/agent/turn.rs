@@ -16,6 +16,12 @@ use crate::llm::{
 
 // ── TurnOutcome ───────────────────────────────────────────────────────────────
 
+/// Request metadata used for turn diagnostics and overflow handling.
+pub(crate) struct TurnRequestMetadata<'a> {
+    pub model: &'a str,
+    pub overflow_retry_remaining: usize,
+}
+
 /// The result of one LLM streaming turn.
 #[derive(Debug)]
 pub(crate) enum TurnOutcome {
@@ -36,8 +42,14 @@ pub(crate) enum TurnOutcome {
     },
     /// The stream failed with a context-overflow error eligible for retry.
     ContextOverflow(crate::llm::ProviderError),
-    /// The stream failed with a non-recoverable error.
-    Error(crate::llm::ProviderError),
+    /// The stream failed with a non-recoverable error, retaining safe request
+    /// metadata and stream counts for the durable failed-attempt record.
+    Error {
+        error: crate::llm::ProviderError,
+        diagnostics: Box<crate::session_event::TurnFailureDiagnostics>,
+        partial_content: String,
+        partial_thinking: Option<String>,
+    },
     /// The model indicated a tool call was coming but no call arrived
     /// (e.g. truncated by max_tokens).
     ToolIntentWithNoCall,
@@ -57,7 +69,7 @@ pub(crate) async fn stream_assistant_turn(
     messages: Vec<Message>,
     tool_defs: Vec<ToolDefinition>,
     sink: &dyn AgentEventSink,
-    overflow_retry_remaining: usize,
+    request: TurnRequestMetadata<'_>,
     hook_ctx: HookDispatchContext<'_>,
     cancel_rx: &mut watch::Receiver<CancelLevel>,
 ) -> TurnOutcome {
@@ -70,6 +82,32 @@ pub(crate) async fn stream_assistant_turn(
     if *cancel_rx.borrow() >= CancelLevel::HardAbort {
         return TurnOutcome::Cancelled;
     }
+
+    let request_summary = serde_json::json!({
+        "model": request.model,
+        "messages": messages,
+        "tools": tool_defs.iter().map(|tool| serde_json::json!({
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.parameters,
+            "streaming_field": tool.streaming_field,
+        })).collect::<Vec<_>>(),
+    });
+    let request_payload = serde_json::to_vec(&request_summary).unwrap_or_default();
+    let request_bytes = request_payload.len();
+    let request_fingerprint = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&request_payload)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let mut diagnostics = crate::session_event::TurnFailureDiagnostics {
+        model: request.model.to_string(),
+        request_fingerprint,
+        request_bytes,
+        ..Default::default()
+    };
 
     let mut stream = provider.stream_chat_with_tools(
         messages,
@@ -128,6 +166,8 @@ pub(crate) async fn stream_assistant_turn(
                     )
                     .await;
                 }
+                diagnostics.text_delta_count += 1;
+                diagnostics.text_bytes = diagnostics.text_bytes.saturating_add(text.len());
                 send_agent_event(
                     sink,
                     AgentEvent::TextToken {
@@ -158,6 +198,8 @@ pub(crate) async fn stream_assistant_turn(
                     )
                     .await;
                 }
+                diagnostics.thinking_delta_count += 1;
+                diagnostics.thinking_bytes = diagnostics.thinking_bytes.saturating_add(t.len());
                 send_agent_event(sink, AgentEvent::ThinkingToken(t.clone()));
                 assistant_thinking
                     .get_or_insert_with(String::new)
@@ -195,6 +237,7 @@ pub(crate) async fn stream_assistant_turn(
                 .await;
             }
             LlmEvent::ToolCallArgsDelta { id, partial_json } => {
+                diagnostics.tool_delta_count += 1;
                 send_agent_event(sink, AgentEvent::ToolCallArgsDelta { id, partial_json });
             }
             LlmEvent::ToolCall { id, name, args } => {
@@ -202,10 +245,20 @@ pub(crate) async fn stream_assistant_turn(
             }
             LlmEvent::Done => break,
             LlmEvent::Error(e) => {
-                if overflow_retry_remaining > 0 && compaction::is_context_overflow_error(&e) {
+                if request.overflow_retry_remaining > 0 && compaction::is_context_overflow_error(&e)
+                {
                     return TurnOutcome::ContextOverflow(e);
                 }
-                return TurnOutcome::Error(e);
+                diagnostics.provider_source = e.source.clone();
+                diagnostics.status_code = e.status_code;
+                diagnostics.error_code = e.code.clone();
+                diagnostics.request_id = e.request_id.clone();
+                return TurnOutcome::Error {
+                    error: e,
+                    diagnostics: Box::new(diagnostics),
+                    partial_content: assistant_text,
+                    partial_thinking: assistant_thinking,
+                };
             }
             LlmEvent::StatusUpdate(msg) => {
                 send_agent_event(sink, AgentEvent::StatusUpdate(msg.clone()));
