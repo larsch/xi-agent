@@ -609,12 +609,17 @@ fn handle_selection_mode_key(app: &mut App, config: &XiConfig, key: KeyEvent) ->
         KeyCode::Esc => {
             if app.has_pending_ask() {
                 app.cancel_pending_ask();
+            } else if matches!(
+                app.selection.kind,
+                Some(
+                    crate::selection_state::SelectionKind::Model
+                        | crate::selection_state::SelectionKind::Thinking
+                        | crate::selection_state::SelectionKind::KeybindingHelp
+                )
+            ) {
+                app.exit_selection_mode();
             } else if app.in_slash_mode() {
                 app.reset_textarea();
-            } else if app.selection.kind
-                == Some(crate::selection_state::SelectionKind::KeybindingHelp)
-            {
-                app.exit_selection_mode();
             } else if app.streaming() {
                 // Esc no longer aborts the agent loop — use Ctrl-C for that.
                 app.push_notice(Message::assistant(
