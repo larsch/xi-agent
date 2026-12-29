@@ -20,6 +20,16 @@ const OPENROUTER_DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const OPENROUTER_REFERER: &str = "https://github.com/larsch/xi-agent";
 const OPENROUTER_TITLE: &str = "xi";
 
+/// Derive an Ollama-native API base from an OpenAI-compatible `/v1` URL.
+/// The provider's existing base URL and API key are reused so Ollama-backed
+/// OpenAI-compatible gateways can expose runtime context via `/api/ps`.
+fn ollama_api_base_from_openai_base(base_url: &str) -> Option<String> {
+    base_url
+        .trim_end_matches('/')
+        .strip_suffix("/v1")
+        .map(str::to_string)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CopilotApiRoute {
     OpenAiChatCompletions,
@@ -227,9 +237,15 @@ pub fn build_provider_for_instance(
                     instance.id
                 )
             })?;
-            // Check DeepSeek before `base_url` is moved into the provider.
+            // Check DeepSeek and derive an optional Ollama-native API base
+            // before `base_url` is moved into the provider.
             let is_ds = is_deepseek_url(&base_url);
-            let mut p = OpenAiProvider::new(base_url, model, api_key);
+            let ollama_api_base = if instance.backend_preset == BackendPreset::OpenAiCompatible {
+                ollama_api_base_from_openai_base(&base_url)
+            } else {
+                None
+            };
+            let mut p = OpenAiProvider::new(base_url, model, api_key.clone());
             log::debug!(
                 "provider build: id={} backend={:?} api={:?} thinking={:?}",
                 instance.id,
@@ -252,6 +268,21 @@ pub fn build_provider_for_instance(
                 log::debug!("provider build: skipping reasoning_effort (backend is not OpenAi)");
             }
             p.spawn_context_window_refresh();
+            if let Some(ollama_base) = ollama_api_base {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let model = model.to_string();
+                    handle.spawn(async move {
+                        ollama::fetch_and_cache_running_contexts(&ollama_base, Some(&api_key))
+                            .await;
+                        log::debug!(
+                            "Ollama runtime context lookup complete for model {model}: {:?}",
+                            OllamaProvider::cached_context_window(&model),
+                        );
+                    });
+                } else {
+                    log::debug!("Ollama runtime context lookup skipped: no tokio runtime");
+                }
+            }
             Ok(Arc::new(p))
         }
         BackendPreset::OpenRouter => {
@@ -349,7 +380,7 @@ pub fn build_provider_for_instance(
 mod tests {
     use super::{
         CopilotApiRoute, ThinkingSupport, build_provider_for_instance, classify_copilot_route,
-        diagnostic_api_route, thinking_support_for_instance,
+        diagnostic_api_route, ollama_api_base_from_openai_base, thinking_support_for_instance,
     };
     use crate::auth::types::{AuthFile, ProviderCredentials};
     use crate::config::XiConfig;
@@ -362,6 +393,26 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method, path},
     };
+
+    #[test]
+    fn ollama_api_base_is_derived_from_openai_compatible_v1_url() {
+        assert_eq!(
+            ollama_api_base_from_openai_base("https://openai.hal9k.dk/v1"),
+            Some("https://openai.hal9k.dk".to_string()),
+        );
+        assert_eq!(
+            ollama_api_base_from_openai_base("https://api.example.test/v1/"),
+            Some("https://api.example.test".to_string()),
+        );
+        assert_eq!(
+            ollama_api_base_from_openai_base("https://api.example.test/openai/v1"),
+            Some("https://api.example.test/openai".to_string()),
+        );
+        assert_eq!(
+            ollama_api_base_from_openai_base("https://api.example.test"),
+            None,
+        );
+    }
 
     #[test]
     fn copilot_route_uses_responses_for_codex_models() {
