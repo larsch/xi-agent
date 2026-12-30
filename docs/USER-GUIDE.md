@@ -15,15 +15,15 @@ xi
 To submit a prompt immediately after the UI opens:
 
 ```sh
-xi --prompt Summarize this project
+xi --prompt "Summarize this project"
 xi --prompt-file task.txt
 ```
 
-To run without the UI, select a configured provider instance and provide a
-prompt:
+To run without the UI, add `--print` to a prompt:
 
 ```sh
-xi --provider my-provider --print Summarize this project
+xi --provider my-provider --print --prompt "Summarize this project"
+xi --print --prompt-file task.txt
 ```
 
 The final response is written to stdout. Tool activity and diagnostics are
@@ -37,9 +37,9 @@ written to stderr. Run `xi --help` for the complete option list, or
 | `-P`, `--provider <ID>` | Select a configured provider instance. |
 | `--agent <NAME>` | Select a discovered agent profile for this run. |
 | `-m`, `--model <NAME>` | Override the model name. |
-| `-p`, `--print <PROMPT...>` | Send a prompt in non-interactive mode, stream the response, and exit. |
-| `--prompt <PROMPT...>` | Open the UI and automatically submit the prompt. |
-| `--prompt-file <PATH>` | Open the UI and submit the UTF-8 file contents as the initial prompt. |
+| `-p`, `--print` | Print the response to stdout and exit without starting the UI; requires `--prompt` or `--prompt-file`. |
+| `--prompt <PROMPT>` | Submit the prompt at startup. |
+| `--prompt-file <PATH>` | Submit the UTF-8 file contents as the initial prompt. |
 | `--resume` | Resume the latest session for the current directory. |
 | `--enable <FEATURE>` | Enable a runtime feature; repeatable. |
 | `--disable <FEATURE>` | Disable a runtime feature; repeatable. |

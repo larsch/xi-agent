@@ -120,35 +120,21 @@ struct Cli {
     #[arg(long, short = 'm', value_name = "MODEL")]
     model: Option<String>,
 
-    /// Run in non-interactive mode: send PROMPT, stream the response to
-    /// stdout, and exit.  Accepts multiple words without shell quoting.
+    /// Run in non-interactive mode: print the response to stdout and exit
+    /// without starting the UI.  Requires --prompt or --prompt-file.
     #[arg(
         long,
         short = 'p',
-        value_name = "PROMPT",
-        num_args = 1..,
         conflicts_with_all = ["theme_demo", "print_system_prompt"]
     )]
-    print: Option<Vec<String>>,
+    print: bool,
 
-    /// Start the interactive UI and automatically submit PROMPT.
-    /// Accepts multiple words without shell quoting.
-    #[arg(
-        long,
-        value_name = "PROMPT",
-        num_args = 1..,
-        conflicts_with_all = ["prompt_file", "print"]
-    )]
-    prompt: Option<Vec<String>>,
+    /// Prompt to submit at startup (in the UI, or headless with --print).
+    #[arg(long, value_name = "PROMPT", conflicts_with = "prompt_file")]
+    prompt: Option<String>,
 
-    /// Start the interactive UI and automatically submit the UTF-8 contents
-    /// of PATH as the initial prompt.
-    #[arg(
-        long,
-        value_name = "PATH",
-        conflicts_with = "prompt",
-        conflicts_with = "print"
-    )]
+    /// Submit the UTF-8 contents of PATH as the initial prompt.
+    #[arg(long, value_name = "PATH")]
     prompt_file: Option<std::path::PathBuf>,
 
     /// Auto-resume the most recent session for the current working directory.
@@ -207,11 +193,11 @@ fn build_file_tracker() -> FileTracker {
 }
 
 fn read_initial_prompt(
-    prompt: Option<Vec<String>>,
+    prompt: Option<String>,
     prompt_file: Option<std::path::PathBuf>,
 ) -> io::Result<Option<String>> {
     match (prompt, prompt_file) {
-        (Some(words), None) => Ok(Some(words.join(" "))),
+        (Some(text), None) => Ok(Some(text)),
         (None, Some(path)) => std::fs::read_to_string(&path).map(Some).map_err(|e| {
             io::Error::new(
                 ErrorKind::InvalidInput,
@@ -357,9 +343,14 @@ async fn main() -> io::Result<()> {
     // Config only stores user-configured instances and overrides.
 
     // ── Non-interactive (--print / -p) mode ───────────────────────────────────
-    if let Some(words) = cli.print {
+    if cli.print {
         features.validate_print_mode()?;
-        let prompt = words.join(" ");
+        let Some(prompt) = initial_prompt else {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "--print requires a prompt: pass --prompt <PROMPT> or --prompt-file <PATH>",
+            ));
+        };
         return print_mode::run_print_mode(
             prompt,
             cli.provider.as_deref(),
@@ -1421,9 +1412,9 @@ mod tests {
     }
 
     #[test]
-    fn read_initial_prompt_joins_inline_words() {
+    fn read_initial_prompt_takes_a_single_value() {
         assert_eq!(
-            super::read_initial_prompt(Some(vec!["fix".into(), "tests".into()]), None).unwrap(),
+            super::read_initial_prompt(Some("fix tests".into()), None).unwrap(),
             Some("fix tests".into())
         );
     }
@@ -1431,11 +1422,51 @@ mod tests {
     #[test]
     fn read_initial_prompt_rejects_both_sources() {
         let err = super::read_initial_prompt(
-            Some(vec!["inline".into()]),
+            Some("inline".into()),
             Some(std::path::PathBuf::from("prompt.txt")),
         )
         .unwrap_err();
         assert!(err.to_string().contains("cannot be used together"));
+    }
+
+    #[test]
+    fn print_flag_composes_with_prompt_sources_and_takes_no_value() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let matches = super::Cli::command()
+            .try_get_matches_from(["xi", "--print", "--prompt", "fix tests"])
+            .expect("--print composes with --prompt");
+        let cli = super::Cli::from_arg_matches(&matches).unwrap();
+        assert!(cli.print);
+        assert_eq!(cli.prompt.as_deref(), Some("fix tests"));
+
+        let matches = super::Cli::command()
+            .try_get_matches_from(["xi", "-p", "--prompt-file", "task.txt"])
+            .expect("--print composes with --prompt-file");
+        let cli = super::Cli::from_arg_matches(&matches).unwrap();
+        assert!(cli.print);
+        assert_eq!(
+            cli.prompt_file.as_deref(),
+            Some(std::path::Path::new("task.txt"))
+        );
+
+        // Words after the prompt are extra arguments, not part of the prompt.
+        assert!(
+            super::Cli::command()
+                .try_get_matches_from(["xi", "--prompt", "fix", "tests"])
+                .is_err()
+        );
+        // --print no longer accepts an inline prompt.
+        assert!(
+            super::Cli::command()
+                .try_get_matches_from(["xi", "--print", "fix tests"])
+                .is_err()
+        );
+        assert!(
+            super::Cli::command()
+                .try_get_matches_from(["xi", "--prompt", "a", "--prompt-file", "b"])
+                .is_err()
+        );
     }
 
     #[test]

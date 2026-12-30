@@ -60,9 +60,9 @@ cargo install --path .
 | `-P` | `--provider <PROVIDER>` | Configured provider instance id to use |
 | | `--agent <AGENT>` | Agent profile to use (overrides the configured agent for this run) |
 | `-m` | `--model <MODEL>` | Model name to use (e.g. gpt-4o, llama3.1) |
-| `-p` | `--print <PROMPT>...` | Run in non-interactive mode: send PROMPT, stream the response to stdout, and exit. Accepts multiple words without shell quoting |
-| | `--prompt <PROMPT>...` | Start the interactive UI and automatically submit PROMPT. Accepts multiple words without shell quoting |
-| | `--prompt-file <PATH>` | Start the interactive UI and automatically submit the UTF-8 contents of PATH, preserving multiline prompts |
+| `-p` | `--print` | Run in non-interactive mode: print the response to stdout and exit without starting the UI. Requires `--prompt` or `--prompt-file` |
+| | `--prompt <PROMPT>` | Submit PROMPT at startup (quote it as one shell argument) |
+| | `--prompt-file <PATH>` | Submit the UTF-8 contents of PATH at startup, preserving multiline prompts |
 | | `--resume` | Auto-resume the most recent session for the current working directory |
 | | `--enable <FEATURE>` | Enable a runtime feature (repeatable; last override wins) |
 | | `--disable <FEATURE>` | Disable a runtime feature (repeatable; last override wins) |
@@ -201,9 +201,11 @@ rather than requiring shell-quoted payload arguments.
 Send a single prompt and stream the response to stdout:
 
 ```sh
-xi --print "explain the Cargo.toml"
-xi -p "what does src/agent/mod.rs do"
+xi --print --prompt "explain the Cargo.toml"
+xi -p --prompt "what does src/agent/mod.rs do"
+xi --print --prompt-file task.txt
 ```
 
 Tool calls are printed to stderr; final output goes to stdout, making it
-pipeline-friendly.
+pipeline-friendly. When a prompt starts with `-`, pass it as `--prompt=<text>`
+so it is not mistaken for an option.
