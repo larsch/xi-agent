@@ -71,6 +71,35 @@ cargo install --path .
 | `-h` | `--help` | Print help |
 | `-V` | `--version` | Print version |
 
+## Shell completions
+
+Completions cover options, `--enable`/`--disable` feature names, and live
+values for `--provider`, `--agent`, `--model`, `--theme` and `--prompt-file`
+read from your configuration and discovered agent directories.
+
+`COMPLETE=<shell> xi` prints the registration script. Load it from your shell
+startup file so it stays in step with the installed binary. Note the quoting:
+the script must reach the shell as one string, otherwise zsh splits it and the
+completion widget never registers.
+
+```zsh
+# zsh (~/.zshrc)
+eval "$(COMPLETE=zsh xi)"
+```
+
+```sh
+# bash (~/.bashrc)
+source <(COMPLETE=bash xi)
+```
+
+```fish
+# fish (~/.config/fish/completions/xi.fish)
+COMPLETE=fish xi | source
+```
+
+Elvish and PowerShell work the same way: `COMPLETE=elvish xi` and
+`COMPLETE=powershell xi` print a script; load it from your startup file.
+
 ## Session IPC
 
 Start an interactive session with `--enable=session-ipc` (or set

@@ -1,4 +1,5 @@
 use clap::{CommandFactory, FromArgMatches, Parser};
+use clap_complete::engine::{ArgValueCompleter, CompletionCandidate, PathCompleter};
 use crossterm::{
     event::{Event, EventStream, MouseButton, MouseEventKind},
     execute,
@@ -176,6 +177,159 @@ struct Cli {
     theme_demo: bool,
 }
 
+// ── Shell completion ──────────────────────────────────────────────────────────
+
+/// Answer a shell completion request and exit, or return immediately when the
+/// process was started normally.
+///
+/// `COMPLETE=zsh xi` prints the registration script the user sources from
+/// their shell.  The completion calls that script makes later run with
+/// `COMPLETE` set plus the words typed so far.  Called first thing in `main`
+/// so a TAB press never migrates data, initialises logging, or fails loudly on
+/// a broken config.
+fn complete_shell_words() {
+    clap_complete::CompleteEnv::with_factory(completion_command).complete();
+}
+
+/// The command definition used by the completion engine: the normal CLI plus
+/// value completers for options whose candidates come from the user's
+/// environment instead of from clap.
+fn completion_command() -> clap::Command {
+    Cli::command()
+        // The binary users type is `xi`; the crate name would otherwise bind
+        // the registration script to `xi-agent`.
+        .name("xi")
+        .mut_arg("provider", |arg| {
+            arg.add(ArgValueCompleter::new(complete_providers))
+        })
+        .mut_arg("agent", |arg| {
+            arg.add(ArgValueCompleter::new(complete_agents))
+        })
+        .mut_arg("model", |arg| {
+            arg.add(ArgValueCompleter::new(complete_models))
+        })
+        .mut_arg("prompt_file", |arg| {
+            arg.value_hint(clap::ValueHint::FilePath)
+        })
+        .mut_arg("theme", |arg| {
+            arg.add(ArgValueCompleter::new(theme_completer()))
+        })
+}
+
+fn complete_providers(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
+    // Completion never reports configuration problems to the terminal.
+    let Ok(config) = XiConfig::load() else {
+        return Vec::new();
+    };
+    filter_candidates(provider_candidates(&config), strip_value_prefix(current))
+}
+
+fn complete_agents(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
+    filter_candidates(
+        agent_candidates(&load_agents()),
+        strip_value_prefix(current),
+    )
+}
+
+fn complete_models(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
+    let Ok(config) = XiConfig::load() else {
+        return Vec::new();
+    };
+    filter_candidates(model_candidates(&config), strip_value_prefix(current))
+}
+
+/// `--provider=gpt` is a single shell word; the value being completed starts
+/// after the option and its `=`.  Splitting is the shell's job, so do it
+/// here rather than expecting every shell to hand over bare values.
+fn strip_value_prefix(current: &std::ffi::OsStr) -> std::ffi::OsString {
+    let Some(text) = current.to_str() else {
+        return current.to_owned();
+    };
+    // Only `--provider=` introduces a value; `--provider=we` must keep its
+    // leading dashes so the value prefix is still honoured.
+    let Some(option_end) = text.rfind('=') else {
+        return current.to_owned();
+    };
+    std::ffi::OsString::from(&text[option_end + 1..])
+}
+
+/// Themes are TOML files; directories stay visible so the user can descend.
+fn theme_completer() -> PathCompleter {
+    PathCompleter::any().filter(|path| {
+        path.is_file()
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "toml")
+    })
+}
+
+/// Keep only candidates matching the word being completed, in a stable order.
+fn filter_candidates(
+    candidates: impl IntoIterator<Item = CompletionCandidate>,
+    current: impl AsRef<std::ffi::OsStr>,
+) -> Vec<CompletionCandidate> {
+    let prefix = current.as_ref().to_string_lossy().into_owned();
+    let mut candidates: Vec<CompletionCandidate> = candidates
+        .into_iter()
+        .filter(|candidate| {
+            candidate
+                .get_value()
+                .to_string_lossy()
+                .starts_with(&*prefix)
+        })
+        .collect();
+    candidates.sort();
+    candidates
+}
+
+/// Every provider instance xi would accept for `--provider`, annotated with
+/// its backend.
+fn provider_candidates(config: &XiConfig) -> Vec<CompletionCandidate> {
+    config
+        .resolve_effective_providers()
+        .into_iter()
+        .map(|instance| {
+            CompletionCandidate::new(instance.id).help(Some(instance.backend_preset.label().into()))
+        })
+        .collect()
+}
+
+/// Selectable agent profiles; subagents are only reachable from the
+/// orchestrator, so they are not offered as `--agent` values.
+fn agent_candidates(agents: &[agents::AgentMeta]) -> Vec<CompletionCandidate> {
+    agents
+        .iter()
+        .filter(|agent| agent.mode == agents::AgentMode::Primary)
+        .map(|agent| {
+            let candidate = CompletionCandidate::new(agent.name.clone());
+            if agent.description.is_empty() {
+                candidate
+            } else {
+                candidate.help(Some(agent.description.clone().into()))
+            }
+        })
+        .collect()
+}
+
+/// Model names xi already knows about: the effective model of every provider
+/// instance, annotated with the instances that would use it.
+fn model_candidates(config: &XiConfig) -> Vec<CompletionCandidate> {
+    let mut providers_by_model: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for instance in config.resolve_effective_providers() {
+        providers_by_model
+            .entry(instance.effective_model().to_string())
+            .or_default()
+            .push(instance.id);
+    }
+    providers_by_model
+        .into_iter()
+        .map(|(model, providers)| {
+            CompletionCandidate::new(model).help(Some(providers.join(", ").into()))
+        })
+        .collect()
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 /// Build a [`FileTracker`] pre-configured to ignore xi-agent's own generated files:
@@ -241,8 +395,18 @@ impl StartupTimer {
     }
 }
 
-#[tokio::main]
-async fn main() -> io::Result<()> {
+fn main() -> io::Result<()> {
+    // Completion is answered before the runtime exists so a TAB press pays for
+    // neither runtime startup nor any other startup work in `run_main`.
+    complete_shell_words();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime")
+        .block_on(run_main())
+}
+
+async fn run_main() -> io::Result<()> {
     #[cfg(unix)]
     if let Some(context) = sudo_ipc::helper_context() {
         let context = context.map_err(io::Error::other)?;
@@ -1467,6 +1631,155 @@ mod tests {
                 .try_get_matches_from(["xi", "--prompt", "a", "--prompt-file", "b"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn provider_candidates_cover_builtins_and_configured_instances() {
+        let mut config = XiConfig::default();
+        config.providers.push(ProviderInstance::new(
+            "work-webui",
+            BackendPreset::OpenWebUi,
+        ));
+
+        let candidates = super::provider_candidates(&config);
+        let values: Vec<String> = candidates
+            .iter()
+            .map(|candidate| candidate.get_value().to_string_lossy().into_owned())
+            .collect();
+
+        assert!(values.contains(&"work-webui".to_string()));
+        assert!(values.contains(&"openai".to_string()));
+        let webui = candidates
+            .iter()
+            .find(|candidate| candidate.get_value() == "work-webui")
+            .expect("configured instance is offered");
+        assert_eq!(
+            webui
+                .get_help()
+                .map(|help| help.to_string().trim().to_string()),
+            Some(BackendPreset::OpenWebUi.label().to_string())
+        );
+    }
+
+    #[test]
+    fn agent_candidates_offer_only_primary_agents_with_descriptions() {
+        let agent = |name: &str, mode: crate::agents::AgentMode, description: &str| {
+            crate::agents::AgentMeta {
+                name: name.into(),
+                description: description.into(),
+                mode,
+                include_tools: vec![],
+                exclude_tools: vec![],
+                include_skills: vec![],
+                exclude_skills: vec![],
+                system_prompt: String::new(),
+                agents_md: None,
+                path: std::path::PathBuf::from("/agents"),
+                base_dir: std::path::PathBuf::from("/agents"),
+            }
+        };
+        let agents = vec![
+            agent("helper", crate::agents::AgentMode::Primary, "helps out"),
+            agent("worker", crate::agents::AgentMode::Subagent, "hidden"),
+            agent("plain", crate::agents::AgentMode::Primary, ""),
+        ];
+
+        let candidates = super::agent_candidates(&agents);
+        let values: Vec<String> = candidates
+            .iter()
+            .map(|candidate| candidate.get_value().to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(values, ["helper", "plain"]);
+        assert_eq!(
+            candidates[0]
+                .get_help()
+                .map(|help| help.to_string().trim().to_string()),
+            Some("helps out".to_string())
+        );
+        assert!(candidates[1].get_help().is_none());
+    }
+
+    #[test]
+    fn model_candidates_deduplicate_and_name_their_providers() {
+        let mut config = XiConfig::default();
+        let mut custom = ProviderInstance::new("work", BackendPreset::OpenWebUi);
+        custom.model = Some("shared-model".into());
+        config.providers.push(custom);
+        config.providers.push(ProviderInstance::new(
+            "local",
+            BackendPreset::OpenAiCompatible,
+        ));
+
+        let candidates = super::model_candidates(&config);
+        let shared = candidates
+            .iter()
+            .find(|candidate| candidate.get_value() == "shared-model")
+            .expect("configured model is offered");
+
+        assert_eq!(
+            shared
+                .get_help()
+                .map(|help| help.to_string().trim().to_string()),
+            Some("work".to_string())
+        );
+    }
+
+    #[test]
+    fn strip_value_prefix_removes_only_an_option_assignment() {
+        let prefix = |word: &str| -> String {
+            super::strip_value_prefix(std::ffi::OsStr::new(word))
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        assert_eq!(prefix("--provider="), "");
+        assert_eq!(prefix("--provider"), "--provider");
+        assert_eq!(prefix("--provider=we"), "we");
+        assert_eq!(prefix("--provider=openai-compatible"), "openai-compatible");
+        assert_eq!(prefix(""), "");
+        // A word that is not an option assignment is passed through unchanged.
+        assert_eq!(prefix("plain"), "plain");
+    }
+
+    #[test]
+    fn filter_candidates_matches_prefix_and_sorts() {
+        let values = |current: &str| -> Vec<String> {
+            let candidates =
+                ["zebra", "alpha", "alps"].map(clap_complete::engine::CompletionCandidate::new);
+            super::filter_candidates(candidates, std::ffi::OsStr::new(current))
+                .iter()
+                .map(|candidate| candidate.get_value().to_string_lossy().into_owned())
+                .collect()
+        };
+
+        assert_eq!(values("al"), ["alpha", "alps"]);
+        assert_eq!(values(""), ["alpha", "alps", "zebra"]);
+    }
+
+    #[test]
+    fn completion_command_offers_long_flags_and_feature_values() {
+        let mut command = super::completion_command();
+        let complete = |command: &mut clap::Command, args: &[&str], index: usize| -> Vec<String> {
+            clap_complete::engine::complete(
+                command,
+                args.iter().map(std::ffi::OsString::from).collect(),
+                index,
+                None,
+            )
+            .expect("completion succeeds")
+            .into_iter()
+            .map(|candidate| candidate.get_value().to_string_lossy().into_owned())
+            .collect()
+        };
+
+        let longs = complete(&mut command, &["xi", "--"], 1);
+        assert!(longs.contains(&"--print".to_string()));
+        assert!(longs.contains(&"--prompt-file".to_string()));
+        assert!(!longs.contains(&"--enable-session-ipc".to_string()));
+
+        let features = complete(&mut command, &["xi", "--enable", "s"], 2);
+        assert_eq!(features, ["session-ipc"]);
     }
 
     #[test]

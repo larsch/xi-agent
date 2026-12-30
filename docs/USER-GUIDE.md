@@ -50,6 +50,33 @@ written to stderr. Run `xi --help` for the complete option list, or
 | `-h`, `--help` | Show command-line help. |
 | `-V`, `--version` | Show the installed version. |
 
+### Shell completions
+
+Register completions from your shell startup file, so they always match the
+installed binary. Quote the command substitution: zsh needs the script as a
+single string, and an unquoted `eval $(...)` splits it, leaving no completion
+widget behind.
+
+```zsh
+# zsh (~/.zshrc)
+eval "$(COMPLETE=zsh xi)"
+```
+
+```sh
+# bash (~/.bashrc)
+source <(COMPLETE=bash xi)
+```
+
+```fish
+# fish (~/.config/fish/completions/xi.fish)
+COMPLETE=fish xi | source
+```
+
+Options and feature names are completed statically; `--provider`, `--agent`,
+`--model`, `--theme` and `--prompt-file` complete values from your
+configuration and discovered agent directories. Both `--provider=<TAB>` and
+`--provider <TAB>` are understood.
+
 ## Interactive controls
 
 Press `F1` inside xi to open the complete shortcut list. Common controls:

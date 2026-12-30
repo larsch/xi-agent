@@ -23,6 +23,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.102"
 clap = { version = "4", features = ["derive"] }
+clap_complete = { version = "4.6", features = ["unstable-dynamic"] }
 async-stream = "0.3"
 crossterm = { version = "0.29", features = ["event-stream", "osc52"] }
 futures-util = "0.3.32"
