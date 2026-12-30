@@ -15,6 +15,8 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+#[cfg(test)]
+use crate::selection_state::MAX_SELECTION_VISIBLE;
 use crate::{
     agent_turn_state::VisualUpdate,
     app::{App, InputMode},
@@ -22,18 +24,21 @@ use crate::{
     context_window::context_window_for_model,
     log_view_state::PaddingState,
     mouse_select::LineSource,
-    selection_state::{MAX_SELECTION_VISIBLE, SelectionKind},
+    selection_state::SelectionKind,
 };
 
 use self::{
     info::build_info_line,
     input::wrap_str,
     input::{render_input_panel, split_scrollbar_column, style_textarea},
-    layout::{PanelInputs, compute_panel_heights, input_visual_line_count},
+    layout::{PanelInputs, compute_panel_heights, input_visual_line_count, selection_max_lines},
     log::{ToolBodyConfig, build_log_layout_with_expansion},
     login::build_login_content_lines,
-    menu::{build_completion_lines, build_selection_lines},
+    menu::{build_completion_lines, build_selection_view},
 };
+
+#[cfg(test)]
+use self::menu::build_selection_lines;
 
 fn halfblock_line(width: usize, ch: char, color: Color) -> Line<'static> {
     Line::from(Span::styled(
@@ -595,6 +600,89 @@ fn log_window(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn panel_inputs<'a>(
+    app: &'a App,
+    terminal_height: usize,
+    width: usize,
+    input_line_count: usize,
+    resume_hint_visible: bool,
+    ask_user_header_lines: usize,
+    has_activity: bool,
+    selection_rows: usize,
+    completion_rows: usize,
+) -> PanelInputs<'a> {
+    PanelInputs {
+        terminal_height,
+        width,
+        input_line_count,
+        show_info: app.show_info,
+        login_active: app.login.active,
+        selection_mode: app.selection.active,
+        selection_items_len: selection_rows,
+        completions_len: completion_rows,
+        resume_hint_visible,
+        ask_user_selection_no_freeform: app.ask_user_selection_no_freeform(),
+        ask_user_header_lines,
+        login_url: app.login.url.as_deref(),
+        has_login_code: app.login.code.is_some(),
+        has_activity,
+        has_provider_status: app.provider_status_visible(),
+        queued_steering_len: app.queue_preview_above_line_count(),
+    }
+}
+
+/// Lays out the selection menu for the current frame: derives the row budget
+/// from the other panels and wraps each item, keeping the selected item in
+/// view. Returns `None` when no selection menu is active.
+#[allow(clippy::too_many_arguments)]
+fn frame_selection_view(
+    app: &App,
+    terminal_height: usize,
+    width: usize,
+    input_line_count: usize,
+    resume_hint_visible: bool,
+    ask_user_header_lines: usize,
+    below_input_preview_height: usize,
+    has_activity: bool,
+) -> Option<menu::SelectionView> {
+    if !app.selection.active {
+        return None;
+    }
+    let inputs = panel_inputs(
+        app,
+        terminal_height,
+        width,
+        input_line_count,
+        resume_hint_visible,
+        ask_user_header_lines,
+        has_activity,
+        0,
+        0,
+    );
+    let max_lines = selection_max_lines(inputs, below_input_preview_height);
+    let view = build_selection_view(
+        &app.theme.menu.selection,
+        &app.selection.items,
+        app.selection.selected,
+        app.selection.scroll,
+        width,
+        max_lines,
+    );
+    if view.has_scrollbar() {
+        Some(build_selection_view(
+            &app.theme.menu.selection,
+            &app.selection.items,
+            app.selection.selected,
+            app.selection.scroll,
+            width.saturating_sub(1),
+            max_lines,
+        ))
+    } else {
+        Some(view)
+    }
+}
+
 pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
     style_textarea(app);
 
@@ -623,24 +711,41 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
         app.log_view.full_output,
         width,
     );
-    let mut layout = compute_panel_heights(PanelInputs {
+    let mut selection_view = frame_selection_view(
+        app,
         terminal_height,
         width,
         input_line_count,
-        show_info: app.show_info,
-        login_active: app.login.active,
-        selection_mode: app.selection.active,
-        selection_items_len: app.selection.items.len(),
-        completions_len: app.completion.completions.len(),
         resume_hint_visible,
-        ask_user_selection_no_freeform: app.ask_user_selection_no_freeform(),
         ask_user_header_lines,
-        login_url: app.login.url.as_deref(),
-        has_login_code: app.login.code.is_some(),
-        has_activity: app.log_view.full_output,
-        has_provider_status: app.provider_status_visible(),
-        queued_steering_len: app.queue_preview_above_line_count(),
-    });
+        below_input_preview_height,
+        app.log_view.full_output,
+    );
+    let selection_rows = selection_view.as_ref().map_or(0, |v| v.lines.len());
+    let completion_popup_lines =
+        if !app.selection.active && !app.login.active && !app.completion.completions.is_empty() {
+            Some(build_completion_lines(
+                &app.theme.menu,
+                &app.completion.completions,
+                app.completion.completion_selected,
+                width,
+            ))
+        } else {
+            None
+        };
+    let completion_rows = completion_popup_lines.as_ref().map_or(0, |l| l.len());
+
+    let mut layout = compute_panel_heights(panel_inputs(
+        app,
+        terminal_height,
+        width,
+        input_line_count,
+        resume_hint_visible,
+        ask_user_header_lines,
+        app.log_view.full_output,
+        selection_rows,
+        completion_rows,
+    ));
 
     let mut chunks = split_panel(f.area(), layout, below_input_preview_height);
 
@@ -701,24 +806,28 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
     // otherwise the log is drawn once with stale geometry and visibly jumps on
     // the following frame.
     let final_has_activity = app.log_view.full_output;
-    let final_layout = compute_panel_heights(PanelInputs {
+    selection_view = frame_selection_view(
+        app,
         terminal_height,
         width,
         input_line_count,
-        show_info: app.show_info,
-        login_active: app.login.active,
-        selection_mode: app.selection.active,
-        selection_items_len: app.selection.items.len(),
-        completions_len: app.completion.completions.len(),
         resume_hint_visible,
-        ask_user_selection_no_freeform: app.ask_user_selection_no_freeform(),
         ask_user_header_lines,
-        login_url: app.login.url.as_deref(),
-        has_login_code: app.login.code.is_some(),
-        has_activity: final_has_activity,
-        has_provider_status: app.provider_status_visible(),
-        queued_steering_len: app.queue_preview_above_line_count(),
-    });
+        below_input_preview_height,
+        final_has_activity,
+    );
+    let final_selection_rows = selection_view.as_ref().map_or(0, |v| v.lines.len());
+    let final_layout = compute_panel_heights(panel_inputs(
+        app,
+        terminal_height,
+        width,
+        input_line_count,
+        resume_hint_visible,
+        ask_user_header_lines,
+        final_has_activity,
+        final_selection_rows,
+        completion_rows,
+    ));
     if final_layout != layout {
         layout = final_layout;
         chunks = split_panel(f.area(), layout, below_input_preview_height);
@@ -989,13 +1098,7 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
     }
 
     if layout.completion_height > 0 {
-        if !app.completion.completions.is_empty() {
-            let popup_lines = build_completion_lines(
-                &app.theme.menu,
-                &app.completion.completions,
-                app.completion.completion_selected,
-                width,
-            );
+        if let Some(popup_lines) = completion_popup_lines {
             f.render_widget(Paragraph::new(popup_lines), completion_area);
         } else if resume_hint_visible {
             let hint = Line::from(vec![
@@ -1087,27 +1190,23 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
 
         f.render_widget(Paragraph::new(header_lines), sel_header_area);
 
-        let selection_total = app.selection.items.len();
-        let selection_scrollbar_needed = selection_total > MAX_SELECTION_VISIBLE;
+        let selection_total = selection_view
+            .as_ref()
+            .map_or(app.selection.items.len(), |v| v.total_items);
+        let selection_scrollbar_needed = selection_view.as_ref().is_some_and(|v| v.has_scrollbar());
+        let first_visible_item = selection_view.as_ref().map_or(0, |v| v.first_item);
         let (sel_content_area, sel_scrollbar_area) = if selection_scrollbar_needed {
             split_scrollbar_column(sel_items_area)
         } else {
             (sel_items_area, None)
         };
 
-        let selection_lines = build_selection_lines(
-            &app.theme.menu.selection,
-            &app.selection.items,
-            app.selection.selected,
-            app.selection.scroll,
-            sel_content_area.width as usize,
-        );
+        let selection_lines = selection_view.take().map(|v| v.lines).unwrap_or_default();
         f.render_widget(Paragraph::new(selection_lines), sel_content_area);
 
         if selection_scrollbar_needed && let Some(scrollbar_area) = sel_scrollbar_area {
-            let max_scroll = selection_total - MAX_SELECTION_VISIBLE;
             let mut scrollbar_state =
-                ScrollbarState::new(max_scroll + 1).position(app.selection.scroll);
+                ScrollbarState::new(selection_total.max(1)).position(first_visible_item);
             f.render_stateful_widget(
                 Scrollbar::new(ScrollbarOrientation::VerticalRight),
                 scrollbar_area,
@@ -2411,13 +2510,10 @@ mod tests {
             },
         ];
 
-        // The completion popup no longer pads labels to a shared column; each
-        // detail follows its label directly.
-        let lines =
-            build_completion_lines(&crate::theme::MenuTheme::default(), &items, usize::MAX, 120);
+        let lines = build_completion_lines(&crate::theme::MenuTheme::default(), &items, 0, 120);
         let first = line_text(&lines[0]);
         let second = line_text(&lines[1]);
-        assert_ne!(first.find('—'), second.find('—'));
+        assert_eq!(first.find('—'), second.find('—'));
     }
 
     #[test]
@@ -2493,17 +2589,9 @@ mod tests {
             .collect();
 
         let lines =
-            build_selection_lines(&crate::theme::SelectionTheme::default(), &items, 2, 0, 80);
-        assert!(
-            line_text(&lines[2]).starts_with("▶ item-2"),
-            "selected row should carry the cursor prefix, got {:?}",
-            line_text(&lines[2])
-        );
-        assert!(
-            !line_text(&lines[0]).contains("▶"),
-            "unselected rows should not carry the cursor prefix, got {:?}",
-            line_text(&lines[0])
-        );
+            build_selection_lines(&crate::theme::SelectionTheme::default(), &items, 6, 5, 80);
+        assert!(line_text(&lines[1]).contains("▶ item-6"));
+        assert!(!line_text(&lines[0]).contains('▶'));
     }
 
     #[test]
@@ -2522,8 +2610,7 @@ mod tests {
             build_selection_lines(&crate::theme::SelectionTheme::default(), &items, 0, 0, 80);
         let row = line_text(&lines[0]);
         assert!(row.contains("fetching…"));
-        // Loading rows render only the label, not the detail column.
-        assert!(!row.contains("unused"));
+        assert!(!row.contains("▶ "));
     }
 
     #[test]
@@ -2551,8 +2638,6 @@ mod tests {
 
         // Use selected = usize::MAX so neither row gets the ▶ cursor prefix,
         // avoiding multi-byte offset skew in the byte-position comparison.
-        // The selection menu does not pad labels, so details follow each
-        // label directly and need not align across rows.
         let lines = build_selection_lines(
             &crate::theme::SelectionTheme::default(),
             &items,
@@ -2562,7 +2647,7 @@ mod tests {
         );
         let first = line_text(&lines[0]);
         let second = line_text(&lines[1]);
-        assert_ne!(first.find('—'), second.find('—'));
+        assert_eq!(first.find('—'), second.find('—'));
     }
 
     #[test]
@@ -3461,6 +3546,120 @@ mod tests {
             bg_after, bg_before,
             "input bg should change when freeform typing begins (before={bg_before:?}, after={bg_after:?})"
         );
+    }
+
+    #[test]
+    fn ask_user_long_options_wrap_and_stay_visible() {
+        use crate::agent::types::{AskRequest, AskUserOption, AskUserResponse};
+
+        let mut app = make_app();
+        let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel::<AskUserResponse>();
+        let long_a = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi";
+        let long_b = "one two three four five six seven eight nine ten eleven twelve";
+        app.receive_ask_request(AskRequest {
+            question: "Pick one".to_string(),
+            context: None,
+            options: vec![
+                AskUserOption {
+                    title: long_a.to_string(),
+                    description: None,
+                },
+                AskUserOption {
+                    title: long_b.to_string(),
+                    description: None,
+                },
+                AskUserOption {
+                    title: "Short".to_string(),
+                    description: None,
+                },
+            ],
+            allow_multiple: false,
+            allow_freeform: false,
+            reply: reply_tx,
+        });
+
+        // Every option must be fully visible: the panel height has to account
+        // for wrapped rows, not just item count, or the tail of the first
+        // option hides the remaining options entirely.
+        let lines = render_to_plain_lines(&mut app, 60, 20);
+        let text = lines.join("\n");
+        for expected in [
+            "alpha",
+            "lambda mu nu xi",
+            "one two three",
+            "twelve",
+            "Short",
+        ] {
+            assert!(
+                text.contains(expected),
+                "expected {expected:?} to be visible; screen:\n{text}"
+            );
+        }
+        for line in &lines {
+            assert!(
+                line.chars().count() <= 60,
+                "row exceeds terminal width: {line:?}"
+            );
+        }
+
+        // Navigating to the last option keeps the marker on screen.
+        app.selection_select_next();
+        app.selection_select_next();
+        let lines = render_to_plain_lines(&mut app, 60, 20);
+        let marker_row = lines
+            .iter()
+            .position(|line| line.contains('▶'))
+            .unwrap_or_else(|| panic!("selection marker should be visible: {lines:?}"));
+        assert!(
+            lines[marker_row].contains("Short"),
+            "marker should be on the Short row, got {:?}",
+            lines[marker_row]
+        );
+    }
+
+    #[test]
+    fn selection_view_keeps_selected_item_visible_with_row_budget() {
+        use crate::completion::CompletionItem;
+
+        let items: Vec<CompletionItem> = [
+            "first option that is quite long and wraps over multiple rows for sure",
+            "second option that is also long enough to wrap over several display rows",
+            "third option wraps too and needs multiple lines to be shown completely",
+        ]
+        .iter()
+        .map(|label| CompletionItem {
+            label: (*label).to_string(),
+            detail: String::new(),
+            complete_to: String::new(),
+            loading: false,
+            error: false,
+            hint: false,
+            match_range: None,
+        })
+        .collect();
+
+        // A budget smaller than the whole menu must still include the
+        // selected item in full.
+        let view = super::menu::build_selection_view(
+            &crate::theme::SelectionTheme::default(),
+            &items,
+            2,
+            0,
+            40,
+            4,
+        );
+        assert!(view.lines.len() <= 4);
+        let text: String = view
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|s| s.content.as_ref()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("third option wraps too"),
+            "selected item should be visible: {text:?}"
+        );
+        assert!(view.has_scrollbar());
     }
 
     // ── Rendering benchmark harness ───────────────────────────────────────────

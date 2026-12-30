@@ -27,7 +27,11 @@ pub(super) struct PanelInputs<'a> {
     pub(super) show_info: bool,
     pub(super) login_active: bool,
     pub(super) selection_mode: bool,
+    /// Number of display rows the selection menu items will occupy (each
+    /// item may wrap onto several rows).
     pub(super) selection_items_len: usize,
+    /// Number of display rows the completion popup will occupy (each
+    /// completion may wrap onto several rows).
     pub(super) completions_len: usize,
     pub(super) resume_hint_visible: bool,
     pub(super) ask_user_selection_no_freeform: bool,
@@ -143,6 +147,37 @@ pub(super) fn compute_panel_heights(input: PanelInputs<'_>) -> PanelHeights {
         input_height,
         info_height,
     }
+}
+
+/// Maximum number of display rows the selection menu may occupy: the
+/// terminal height minus the other panels (keeping at least one row for the
+/// log), capped at `MAX_SELECTION_VISIBLE`.
+pub(super) fn selection_max_lines(
+    input: PanelInputs<'_>,
+    below_input_preview_height: usize,
+) -> usize {
+    // Completion popup is hidden while a selection menu is active.
+    let probe = compute_panel_heights(PanelInputs {
+        selection_items_len: 0,
+        completions_len: 0,
+        ..input
+    });
+    let chrome = probe.activity_height as usize
+        + probe.pending_messages_height as usize
+        + probe.provider_status_height as usize
+        + probe.completion_height as usize
+        + probe.selection_header_height as usize
+        + probe.login_header_height as usize
+        + probe.login_content_height as usize
+        + 2 * probe.halfblock_height as usize
+        + probe.input_height as usize
+        + probe.info_height as usize
+        + below_input_preview_height
+        + 1; // keep one row for the log
+    input
+        .terminal_height
+        .saturating_sub(chrome)
+        .clamp(1, MAX_SELECTION_VISIBLE)
 }
 
 #[cfg(test)]
