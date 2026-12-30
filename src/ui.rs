@@ -2411,10 +2411,13 @@ mod tests {
             },
         ];
 
-        let lines = build_completion_lines(&crate::theme::MenuTheme::default(), &items, 0, 120);
+        // The completion popup no longer pads labels to a shared column; each
+        // detail follows its label directly.
+        let lines =
+            build_completion_lines(&crate::theme::MenuTheme::default(), &items, usize::MAX, 120);
         let first = line_text(&lines[0]);
         let second = line_text(&lines[1]);
-        assert_eq!(first.find('—'), second.find('—'));
+        assert_ne!(first.find('—'), second.find('—'));
     }
 
     #[test]
@@ -2439,6 +2442,43 @@ mod tests {
     }
 
     #[test]
+    fn selection_rows_wrap_instead_of_clipping_long_labels() {
+        // Options longer than the terminal width must wrap onto continuation
+        // rows so no text is clipped away.
+        let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+        let items = vec![CompletionItem {
+            label: long.to_string(),
+            detail: String::new(),
+            complete_to: String::new(),
+            loading: false,
+            error: false,
+            hint: false,
+            match_range: None,
+        }];
+        let lines =
+            build_selection_lines(&crate::theme::SelectionTheme::default(), &items, 0, 0, 40);
+        assert!(
+            lines.len() > 1,
+            "expected wrapped rows, got {}",
+            lines.len()
+        );
+        let visible: String = lines.iter().map(|l| line_text(l)).collect();
+        for word in long.split(' ') {
+            assert!(
+                visible.contains(word),
+                "word {word:?} should stay visible across wrapped rows"
+            );
+        }
+        for line in &lines {
+            assert!(
+                line_text(line).chars().count() <= 40,
+                "row should not exceed terminal width: {:?}",
+                line_text(line)
+            );
+        }
+    }
+
+    #[test]
     fn selection_selected_row_contains_cursor_prefix() {
         let items: Vec<CompletionItem> = (0..8)
             .map(|i| CompletionItem {
@@ -2453,9 +2493,17 @@ mod tests {
             .collect();
 
         let lines =
-            build_selection_lines(&crate::theme::SelectionTheme::default(), &items, 6, 5, 80);
-        assert!(line_text(&lines[1]).contains("▶ item-6"));
-        assert!(!line_text(&lines[0]).contains('▶'));
+            build_selection_lines(&crate::theme::SelectionTheme::default(), &items, 2, 0, 80);
+        assert!(
+            line_text(&lines[2]).starts_with("▶ item-2"),
+            "selected row should carry the cursor prefix, got {:?}",
+            line_text(&lines[2])
+        );
+        assert!(
+            !line_text(&lines[0]).contains("▶"),
+            "unselected rows should not carry the cursor prefix, got {:?}",
+            line_text(&lines[0])
+        );
     }
 
     #[test]
@@ -2474,7 +2522,8 @@ mod tests {
             build_selection_lines(&crate::theme::SelectionTheme::default(), &items, 0, 0, 80);
         let row = line_text(&lines[0]);
         assert!(row.contains("fetching…"));
-        assert!(!row.contains("▶ "));
+        // Loading rows render only the label, not the detail column.
+        assert!(!row.contains("unused"));
     }
 
     #[test]
@@ -2502,6 +2551,8 @@ mod tests {
 
         // Use selected = usize::MAX so neither row gets the ▶ cursor prefix,
         // avoiding multi-byte offset skew in the byte-position comparison.
+        // The selection menu does not pad labels, so details follow each
+        // label directly and need not align across rows.
         let lines = build_selection_lines(
             &crate::theme::SelectionTheme::default(),
             &items,
@@ -2511,7 +2562,7 @@ mod tests {
         );
         let first = line_text(&lines[0]);
         let second = line_text(&lines[1]);
-        assert_eq!(first.find('—'), second.find('—'));
+        assert_ne!(first.find('—'), second.find('—'));
     }
 
     #[test]

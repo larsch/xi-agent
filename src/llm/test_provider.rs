@@ -74,6 +74,17 @@ const ASK_CONTEXT: &str = "Summary: reproduced the issue locally, narrowed it to
 const ASK_TYPE_QUESTION: &str = "Please type your answer:";
 const ASK_NOTYPE_QUESTION: &str = "Select one of the following:";
 
+// ── Long-option fixture ───────────────────────────────────────────────────────
+
+/// Options whose text exceeds typical terminal widths, used to reproduce
+/// larsch/xi-agent-planning#13 (options clipped to one line in the selection
+/// menu). The first two entries are deliberately longer than eighty columns.
+pub(crate) const LONG_OPTIONS: &[&str] = &[
+    "A very long option title that definitely exceeds the width of an eighty-column terminal and must wrap onto continuation rows instead of being clipped at the right edge",
+    "Another extremely verbose option label with a long description appended via the em-dash separator that also needs to wrap fully so nothing is hidden from the user",
+    "Short",
+];
+
 // ── Markdown fixture ──────────────────────────────────────────────────────────
 
 const MARKDOWN_FIXTURE: &str = r#"# Markdown Showcase
@@ -181,6 +192,7 @@ The list below combines bullet items with fenced code blocks. This exercises the
 | `ask-context [q]`       | question        | Invoke ask_user with context text, options, and freeform input enabled      |
 | `ask-type [q]`          | question        | Invoke ask_user with freeform input only and no predefined option list      |
 | `ask-notype [q]`        | question        | Invoke ask_user with three options and freeform input disabled              |
+| `ask-long [q]`        | question        | Invoke ask_user with over-long options (repro for issue #13 clipping)       |
 | `bash <cmd>`            | shell command   | Execute a real bash command and echo the result as a fenced code block      |
 | `powershell <cmd>`      | shell command   | Execute a real powershell command and echo the result as a fenced code block |
 | `cmd <cmd>`             | shell command   | Execute a real cmd command and echo the result as a fenced code block       |
@@ -265,6 +277,7 @@ const HELP_TEXT: &str = r#"# Test Provider Commands
 | `ask-context [question]` | `ask_user` with context + options + freeform |
 | `ask-type [question]` | `ask_user` freeform only (no options) |
 | `ask-notype [question]` | `ask_user` options only (no freeform) |
+| `ask-long [question]` | `ask_user` with over-long options (repro for issue #13 clipping) |
 | `stream-ask [question]` | Streaming `ask_user` with options + freeform |
 | `stream-ask-context [question]` | Streaming `ask_user` with context + options + freeform |
 | `stream-ask-type [question]` | Streaming `ask_user` freeform only (no options) |
@@ -1655,6 +1668,18 @@ impl super::LlmProvider for TestProvider {
                 ask_user_stream(question, None, &["Choice 1", "Choice 2", "Choice 3"], false)
             }
 
+            "ask-long" => {
+                let question = if rest.is_empty() {
+                    ASK_NOTYPE_QUESTION.to_string()
+                } else {
+                    rest
+                };
+                // Repro for larsch/xi-agent-planning#13: option titles wider
+                // than the terminal must wrap, not clip. Freeform disabled so
+                // only the options exercise the selection menu.
+                ask_user_stream(question, None, LONG_OPTIONS, false)
+            }
+
             "stream-ask" => {
                 let question = if rest.is_empty() {
                     ASK_QUESTION.to_string()
@@ -1920,6 +1945,41 @@ mod tests {
                 .any(|event| matches!(event, LlmEvent::Token { .. }))
         );
         assert!(response.iter().any(|event| matches!(event, LlmEvent::Done)));
+    }
+
+    #[tokio::test]
+    async fn ask_long_command_emits_over_long_options() {
+        let provider = TestProvider::new();
+        let events: Vec<LlmEvent> = provider
+            .stream_chat(
+                vec![Message::user("ask-long")],
+                LlmRequestContext::default(),
+            )
+            .collect()
+            .await;
+
+        let tool_call = events
+            .iter()
+            .find_map(|event| match event {
+                LlmEvent::ToolCall { name, args, .. } if name == "ask_user" => Some(args),
+                _ => None,
+            })
+            .expect("expected ask_user tool call");
+
+        let options = tool_call
+            .get("options")
+            .and_then(serde_json::Value::as_array)
+            .expect("expected options array");
+        assert_eq!(options.len(), LONG_OPTIONS.len());
+        for (option, expected) in options.iter().zip(LONG_OPTIONS) {
+            assert_eq!(option.as_str(), Some(*expected));
+        }
+        // The fixture must actually exercise the clipping repro: at least one
+        // option is wider than eighty columns.
+        assert!(
+            LONG_OPTIONS.iter().any(|o| o.len() > 80),
+            "fixture should include an over-long option"
+        );
     }
 
     #[tokio::test]

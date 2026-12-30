@@ -98,7 +98,13 @@ pub(super) fn compute_panel_heights(input: PanelInputs<'_>) -> PanelHeights {
         0
     };
     let selection_items_height: u16 = if input.selection_mode {
-        input.selection_items_len.clamp(1, MAX_SELECTION_VISIBLE) as u16
+        // Bound the menu by the terminal height so wrapped or numerous
+        // entries cannot push the lower rows off screen; the menu scrolls
+        // (MAX_SELECTION_VISIBLE + scroll) when it overflows.
+        input
+            .selection_items_len
+            .clamp(1, MAX_SELECTION_VISIBLE)
+            .min(input.terminal_height.max(1)) as u16
     } else {
         0
     };
@@ -269,6 +275,31 @@ mod tests {
             queued_steering_len: 0,
         });
         assert_eq!(heights.completion_height, 1);
+    }
+
+    #[test]
+    fn layout_selection_rows_never_exceed_terminal_height() {
+        let heights = compute_panel_heights(PanelInputs {
+            terminal_height: 6,
+            width: 100,
+            input_line_count: 1,
+            show_info: false,
+            login_active: false,
+            selection_mode: true,
+            selection_items_len: MAX_SELECTION_VISIBLE + 10,
+            completions_len: 0,
+            resume_hint_visible: false,
+            ask_user_selection_no_freeform: false,
+            ask_user_header_lines: 0,
+            login_url: None,
+            has_login_code: false,
+            has_activity: false,
+            has_provider_status: false,
+            queued_steering_len: 0,
+        });
+
+        assert!(heights.selection_items_height <= 6);
+        assert_eq!(heights.selection_items_height, 6);
     }
 
     #[test]
