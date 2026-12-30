@@ -622,9 +622,7 @@ fn handle_selection_mode_key(app: &mut App, config: &XiConfig, key: KeyEvent) ->
                 app.reset_textarea();
             } else if app.streaming() {
                 // Esc no longer aborts the agent loop — use Ctrl-C for that.
-                app.push_notice(Message::assistant(
-                    "[Use Ctrl-C to abort the agent loop]".to_string(),
-                ));
+                app.show_streaming_abort_hint();
             } else {
                 if app.in_provider_removal_confirmation_mode() {
                     app.clear_pending_provider_removal();

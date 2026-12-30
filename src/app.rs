@@ -43,6 +43,9 @@ use crate::tracked::Tracked;
 
 pub const DEFAULT_OLLAMA_ENDPOINT: &str = "http://localhost:11434";
 
+/// Notice text shown when `Esc` is pressed during an active agent turn.
+pub const STREAMING_ABORT_HINT: &str = "[Use Ctrl-C to abort the agent loop]";
+
 /// Describes what the agent/provider is currently doing while a turn is active.
 #[derive(Debug, Clone)]
 pub enum StreamingStatus {
@@ -268,6 +271,11 @@ impl App {
     pub(crate) fn end_agent_turn(&mut self) {
         self.agent_turn.end();
         self.log_view.clear_turn_baseline();
+        // The abort hint only makes sense while the loop is still running.
+        self.session
+            .live_turn
+            .notices
+            .retain(|m| m.content != STREAMING_ABORT_HINT);
     }
 
     pub(crate) fn continue_agent_turn_after_tool(&mut self) {
@@ -615,6 +623,22 @@ impl App {
     /// Push a transient UI-only notice (not backed by a `SessionEvent`).
     pub fn push_notice(&mut self, msg: Message) {
         self.session.live_turn.notices.push(msg);
+    }
+
+    /// Show the "use Ctrl-C to abort" hint while an agent turn is active.
+    ///
+    /// Idempotent: repeated presses (e.g. several `Esc` presses) keep a single
+    /// copy. The hint is removed again by [`App::end_agent_turn`].
+    pub fn show_streaming_abort_hint(&mut self) {
+        let already_shown = self
+            .session
+            .live_turn
+            .notices
+            .iter()
+            .any(|m| m.content == STREAMING_ABORT_HINT);
+        if !already_shown {
+            self.push_notice(Message::assistant(STREAMING_ABORT_HINT.to_string()));
+        }
     }
 
     /// Whether there are no committed display messages and no live overlay.
@@ -1352,9 +1376,7 @@ impl App {
             self.cancel_login();
         } else if self.streaming() {
             // Esc no longer aborts the agent loop — use Ctrl-C for that.
-            self.push_notice(Message::assistant(
-                "[Use Ctrl-C to abort the agent loop]".to_string(),
-            ));
+            self.show_streaming_abort_hint();
         } else {
             // Idle: clear input if non-empty, no-op if empty (exception to
             // the feedback invariant — base state with nothing to dismiss).
@@ -2857,12 +2879,33 @@ mod tests {
                 app.runtime.is_running(),
                 "agent task should not be removed by Esc"
             );
-            assert!(
+            let hint_count = |app: &App| {
                 app.session
                     .live_turn
                     .notices
                     .iter()
-                    .any(|m| { m.content.contains("Use Ctrl-C to abort") })
+                    .filter(|m| m.content.contains("Use Ctrl-C to abort"))
+                    .count()
+            };
+            assert_eq!(hint_count(&app), 1, "Esc should show the abort hint once");
+
+            // Repeated Esc presses keep a single hint.
+            app.handle_escape_in_chat_mode();
+            app.handle_escape_in_chat_mode();
+            assert_eq!(hint_count(&app), 1, "repeated Esc must not duplicate hint");
+
+            // The hint disappears once the agent loop ends.
+            app.push_notice(Message::assistant("[notice]".to_string()));
+            app.end_agent_turn();
+            assert_eq!(
+                hint_count(&app),
+                0,
+                "abort hint should be cleared when the turn ends"
+            );
+            assert_eq!(
+                app.session.live_turn.notices.len(),
+                1,
+                "other notices should survive the turn end"
             );
 
             // Clean up.
