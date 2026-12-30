@@ -346,12 +346,12 @@ fn selection_entry_spans(
         );
     }
 
-    let margin = if selected {
-        format!("{INDENT}▶ ")
+    let (margin, margin_fg) = if selected {
+        (format!("{INDENT}▶ "), Color::White)
     } else {
-        "    ".to_string()
+        (format!("{INDENT}· "), Color::DarkGray)
     };
-    let margin_style = Style::default().fg(Color::White).bg(bg);
+    let margin_style = Style::default().fg(margin_fg).bg(bg);
 
     let mut content = vec![Span::styled(
         item.label.clone(),
